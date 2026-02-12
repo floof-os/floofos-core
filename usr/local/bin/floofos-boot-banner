@@ -1,6 +1,8 @@
 #!/bin/bash
 # FloofOS Boot Banner - Display welcome message during boot
 
+rm -f /etc/sudoers.d/live 2>/dev/null || true
+
 clear
 
 cat << 'EOF'
