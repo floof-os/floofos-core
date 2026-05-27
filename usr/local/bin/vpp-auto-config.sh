@@ -248,38 +248,72 @@ for node in $(seq 0 $((NUMA_NODES-1))); do
     echo "NUMA $node: ${NUMA_NIC_COUNT[$node]} NICs, ${NUMA_BANDWIDTH[$node]}Mbps"
 done
 
+# Deployment profile: combined RAM + CPU scoring (bottleneck determines profile)
 if [ $TOTAL_RAM -lt 2048 ]; then
-    DEPLOYMENT_PROFILE="micro"
-    PROFILE_DESC="Embedded/IoT"
+    ram_tier=0
 elif [ $TOTAL_RAM -lt 8192 ]; then
-    DEPLOYMENT_PROFILE="minimal"
-    PROFILE_DESC="Lab/Development"
+    ram_tier=1
 elif [ $TOTAL_RAM -lt 16384 ]; then
-    DEPLOYMENT_PROFILE="small"
-    PROFILE_DESC="Small Production"
+    ram_tier=2
 elif [ $TOTAL_RAM -lt 32768 ]; then
-    DEPLOYMENT_PROFILE="medium"
-    PROFILE_DESC="Medium Production"
+    ram_tier=3
 elif [ $TOTAL_RAM -lt 131072 ]; then
-    DEPLOYMENT_PROFILE="large"
-    PROFILE_DESC="Large Production"
+    ram_tier=4
 else
-    DEPLOYMENT_PROFILE="extreme"
-    PROFILE_DESC="Extreme Performance"
+    ram_tier=5
 fi
 
+if [ $PHYSICAL_CORES -le 2 ]; then
+    cpu_tier=0
+elif [ $PHYSICAL_CORES -le 4 ]; then
+    cpu_tier=1
+elif [ $PHYSICAL_CORES -le 8 ]; then
+    cpu_tier=2
+elif [ $PHYSICAL_CORES -le 16 ]; then
+    cpu_tier=3
+elif [ $PHYSICAL_CORES -le 32 ]; then
+    cpu_tier=4
+else
+    cpu_tier=5
+fi
+
+combined_tier=$ram_tier
+[ $cpu_tier -lt $combined_tier ] && combined_tier=$cpu_tier
+
+# NIC speed can upgrade profile if hardware supports it
 if [ $MAX_NIC_SPEED -ge 100000 ]; then
-    if [ "$DEPLOYMENT_PROFILE" = "small" ] || [ "$DEPLOYMENT_PROFILE" = "medium" ]; then
-        DEPLOYMENT_PROFILE="large"
-        PROFILE_DESC="Large Production (100G+ NICs)"
-    fi
-    if [ $TOTAL_RAM -ge 65536 ] && [ $CPU_CORES -ge 32 ]; then
-        DEPLOYMENT_PROFILE="extreme"
-        PROFILE_DESC="Extreme Performance (100G+ NICs)"
-    fi
+    min_hw=$ram_tier
+    [ $cpu_tier -lt $min_hw ] && min_hw=$cpu_tier
+    [ $combined_tier -lt 4 ] && [ $min_hw -ge 3 ] && combined_tier=4
+    [ $ram_tier -ge 4 ] && [ $cpu_tier -ge 4 ] && combined_tier=5
 fi
 
-echo "Deployment Profile: $DEPLOYMENT_PROFILE ($PROFILE_DESC)"
+case $combined_tier in
+    0) DEPLOYMENT_PROFILE="micro";   PROFILE_DESC="Embedded/IoT" ;;
+    1) DEPLOYMENT_PROFILE="minimal"; PROFILE_DESC="Lab/Development" ;;
+    2) DEPLOYMENT_PROFILE="small";   PROFILE_DESC="Small Production" ;;
+    3) DEPLOYMENT_PROFILE="medium";  PROFILE_DESC="Medium Production" ;;
+    4) DEPLOYMENT_PROFILE="large";   PROFILE_DESC="Large Production" ;;
+    5) DEPLOYMENT_PROFILE="extreme"; PROFILE_DESC="Extreme Performance" ;;
+esac
+
+echo "Deployment Profile: $DEPLOYMENT_PROFILE ($PROFILE_DESC) [RAM tier=$ram_tier CPU tier=$cpu_tier]"
+
+# BIRD/OS memory reservation (excluded from hugepages allocation)
+if [ $TOTAL_RAM -lt 4096 ]; then
+    BIRD_OS_RESERVE_MB=512
+elif [ $TOTAL_RAM -lt 16384 ]; then
+    BIRD_OS_RESERVE_MB=1024
+elif [ $TOTAL_RAM -lt 32768 ]; then
+    BIRD_OS_RESERVE_MB=2048
+elif [ $TOTAL_RAM -lt 65536 ]; then
+    BIRD_OS_RESERVE_MB=4096
+elif [ $TOTAL_RAM -lt 131072 ]; then
+    BIRD_OS_RESERVE_MB=8192
+else
+    BIRD_OS_RESERVE_MB=16384
+fi
+echo "BIRD/OS memory reserve: ${BIRD_OS_RESERVE_MB}MB"
 
 declare -A SOCKET_MEM
 
@@ -398,14 +432,25 @@ max_heap=65536
 
 echo "Heap: ${HEAP_SIZE_MB}MB"
 
-MAIN_CORE=0
-if [ $CPU_CORES -le 2 ]; then
+# Core reservation: core 0 = OS+BIRD, core 1 = VPP main, core 2+ = workers
+if [ $PHYSICAL_CORES -le 2 ]; then
+    MAIN_CORE=0
     WORKER_CORES=1
-elif [ $NUMA_NODES -gt 1 ] && [ $IS_VM -eq 0 ]; then
-    WORKER_CORES=$((CPU_CORES - NUMA_NODES))
+elif [ $PHYSICAL_CORES -le 3 ]; then
+    MAIN_CORE=1
+    WORKER_CORES=1
 else
-    WORKER_CORES=$((CPU_CORES - 1))
+    MAIN_CORE=1
+    if [ $NUMA_NODES -gt 1 ] && [ $IS_VM -eq 0 ]; then
+        # Dual+ socket: core 0=OS, core 1=VPP main on NUMA0, 1 core per extra NUMA for OS
+        WORKER_CORES=$((PHYSICAL_CORES - 2 - (NUMA_NODES - 1)))
+    else
+        # Single socket: core 0=OS, core 1=VPP main
+        WORKER_CORES=$((PHYSICAL_CORES - 2))
+    fi
 fi
+
+[ $WORKER_CORES -lt 1 ] && WORKER_CORES=1
 
 MAX_VPP_WORKERS=62
 if [ $WORKER_CORES -gt $MAX_VPP_WORKERS ]; then
@@ -413,7 +458,7 @@ if [ $WORKER_CORES -gt $MAX_VPP_WORKERS ]; then
     WORKER_CORES=$MAX_VPP_WORKERS
 fi
 
-echo "CPU: $CPU_CORES cores, $NUMA_NODES NUMA, main=$MAIN_CORE, workers=$WORKER_CORES"
+echo "CPU: $PHYSICAL_CORES physical cores, $NUMA_NODES NUMA, main=$MAIN_CORE, workers=$WORKER_CORES"
 
 declare -A WORKERS_PER_NUMA
 declare -A NUMA_WORKER_START
@@ -469,8 +514,12 @@ if [ $NUMA_NODES -gt 1 ] && [ $IS_VM -eq 0 ]; then
             
             phys_cores="${NUMA_PHYSICAL_CORES[$node]}"
             core_array=($(echo "$phys_cores" | tr ',' ' '))
-            
-            skip_count=1
+
+            if [ $node -eq 0 ]; then
+                skip_count=2
+            else
+                skip_count=1
+            fi
             added=0
             for core in "${core_array[@]}"; do
                 if [ $skip_count -gt 0 ]; then
@@ -495,15 +544,16 @@ if [ $NUMA_NODES -gt 1 ] && [ $IS_VM -eq 0 ]; then
             node_end=${NUMA_CPUS_END[$node]}
             
             if [ $node -eq 0 ]; then
-                worker_start=$((node_start + 1))
+                worker_start=$((node_start + 2))
             else
                 worker_start=$((node_start + 1))
             fi
-            
+
             worker_end=$((worker_start + node_workers - 1))
             [ $worker_end -gt $node_end ] && worker_end=$node_end
-            
+
             actual_workers=$((worker_end - worker_start + 1))
+            [ $actual_workers -lt 0 ] && actual_workers=0
             
             if [ $worker_start -le $worker_end ]; then
                 [ -n "$WORKER_LIST" ] && WORKER_LIST="${WORKER_LIST},"
@@ -524,10 +574,11 @@ else
     if [ $HT_ENABLED -eq 1 ]; then
         phys_cores="${NUMA_PHYSICAL_CORES[0]}"
         core_array=($(echo "$phys_cores" | tr ',' ' '))
-        
+
         WORKER_LIST=""
         added=0
         for core in "${core_array[@]}"; do
+            [ "$core" = "0" ] && continue
             [ "$core" = "$MAIN_CORE" ] && continue
             [ $added -ge $WORKER_CORES ] && break
             [ -n "$WORKER_LIST" ] && WORKER_LIST="${WORKER_LIST},"
@@ -673,7 +724,9 @@ esac
 
 [ $NR_HUGEPAGES -lt $min_hugepages ] && NR_HUGEPAGES=$min_hugepages
 
-MAX_HUGEPAGES=$(( (FREE_RAM * 80 / 100) / 2 ))
+AVAILABLE_FOR_VPP=$((FREE_RAM - BIRD_OS_RESERVE_MB))
+[ $AVAILABLE_FOR_VPP -lt 512 ] && AVAILABLE_FOR_VPP=512
+MAX_HUGEPAGES=$(( (AVAILABLE_FOR_VPP * 70 / 100) / 2 ))
 [ $NR_HUGEPAGES -gt $MAX_HUGEPAGES ] && NR_HUGEPAGES=$MAX_HUGEPAGES
 
 power=1
@@ -681,6 +734,25 @@ while [ $power -lt $NR_HUGEPAGES ]; do
     power=$((power * 2))
 done
 NR_HUGEPAGES=$power
+
+# Validate socket-mem fits within hugepages
+TOTAL_HUGEPAGE_MB=$((NR_HUGEPAGES * 2))
+total_socket_req=0
+for node in $(seq 0 $((NUMA_NODES-1))); do
+    total_socket_req=$((total_socket_req + ${SOCKET_MEM[$node]}))
+done
+if [ $total_socket_req -gt $TOTAL_HUGEPAGE_MB ]; then
+    echo "WARNING: socket-mem (${total_socket_req}MB) > hugepages (${TOTAL_HUGEPAGE_MB}MB), reducing"
+    for node in $(seq 0 $((NUMA_NODES-1))); do
+        max_per_node=$((TOTAL_HUGEPAGE_MB / NUMA_NODES))
+        [ ${SOCKET_MEM[$node]} -gt $max_per_node ] && SOCKET_MEM[$node]=$max_per_node
+    done
+    SOCKET_MEM_STR=""
+    for node in $(seq 0 $((NUMA_NODES-1))); do
+        [ -n "$SOCKET_MEM_STR" ] && SOCKET_MEM_STR="${SOCKET_MEM_STR},"
+        SOCKET_MEM_STR="${SOCKET_MEM_STR}${SOCKET_MEM[$node]}"
+    done
+fi
 
 VM_MAX_MAP_COUNT=$((NR_HUGEPAGES * 3 + 2048))
 [ $VM_MAX_MAP_COUNT -lt 65536 ] && VM_MAX_MAP_COUNT=65536
@@ -749,12 +821,12 @@ sysctl -p -f /etc/sysctl.d/80-vpp.conf >/dev/null 2>&1
 sysctl -p -f /etc/sysctl.d/81-vpp-netlink.conf >/dev/null 2>&1
 sysctl -p -f /etc/sysctl.d/82-vpp-performance.conf >/dev/null 2>&1
 
-if [ "$DEPLOYMENT_PROFILE" = "large" ] || [ "$DEPLOYMENT_PROFILE" = "extreme" ]; then
-    SCHEDULER_POLICY="fifo"
-    SCHEDULER_PRIORITY=50
-else
+if [ "$DEPLOYMENT_PROFILE" = "micro" ] || [ "$DEPLOYMENT_PROFILE" = "minimal" ]; then
     SCHEDULER_POLICY=""
     SCHEDULER_PRIORITY=""
+else
+    SCHEDULER_POLICY="rr"
+    SCHEDULER_PRIORITY=10
 fi
 
 case "$DEPLOYMENT_PROFILE" in
@@ -961,7 +1033,7 @@ EOF
 fi
 
 if [ "$DEPLOYMENT_PROFILE" != "micro" ] && [ "$DEPLOYMENT_PROFILE" != "minimal" ]; then
-    IRQ_TARGET_CORE=$MAIN_CORE
+    IRQ_TARGET_CORE=0
     
     IRQ_SCRIPT="/usr/local/bin/vpp-irq-affinity.sh"
     
@@ -1014,8 +1086,8 @@ fi
 
 REBOOT_REQUIRED=0
 
-if [ "$DEPLOYMENT_PROFILE" = "large" ] || [ "$DEPLOYMENT_PROFILE" = "extreme" ]; then
-    if [ $CPU_CORES -ge 8 ] && [ $IS_VM -eq 0 ]; then
+if [ "$DEPLOYMENT_PROFILE" != "micro" ] && [ "$DEPLOYMENT_PROFILE" != "minimal" ]; then
+    if [ $PHYSICAL_CORES -ge 4 ] && [ $IS_VM -eq 0 ]; then
         if [ $NUMA_NODES -gt 1 ]; then
             ISOLATE_RANGES=""
             for node in $(seq 0 $((NUMA_NODES-1))); do
@@ -1035,7 +1107,7 @@ if [ "$DEPLOYMENT_PROFILE" = "large" ] || [ "$DEPLOYMENT_PROFILE" = "extreme" ];
             done
         else
             iso_start=2
-            iso_end=$((CPU_CORES - 1))
+            iso_end=$((LOGICAL_CORES - 1))
             [ $iso_start -lt $iso_end ] && ISOLATE_RANGES="${iso_start}-${iso_end}"
         fi
         
