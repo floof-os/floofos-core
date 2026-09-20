@@ -1,14 +1,22 @@
+# FloofOS - Fast Line-rate Offload On Fabric Operating System
+# Copyright (C) 2025 FloofOS Networks <dev@floofos.io>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License.
+
 [Unit]
 Description=nftables Firewall (Control Plane Protection)
-After=network.target
+After=network.target netns-dataplane.service
+Requires=netns-dataplane.service
+ConditionPathExists=/etc/nftables.d/floofos.nft
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/sbin/nft -f /etc/nftables.d/floofos.nft
-ExecReload=/usr/sbin/nft -f /etc/nftables.d/floofos.nft
-ExecStop=/usr/sbin/nft flush ruleset
+ExecStart=/usr/sbin/ip netns exec dataplane /usr/sbin/nft -f /etc/nftables.d/floofos.nft
+ExecReload=/usr/sbin/ip netns exec dataplane /usr/sbin/nft -f /etc/nftables.d/floofos.nft
+ExecStop=-/usr/sbin/ip netns exec dataplane /usr/sbin/nft delete table inet floofos
 
 [Install]
 WantedBy=multi-user.target
-
