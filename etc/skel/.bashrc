@@ -15,6 +15,11 @@ fi
 
 if [[ -t 0 && -z "$FLOOFCTL_SHELL" ]]; then
     if [ -x /usr/local/bin/cli ]; then
-        /usr/local/bin/cli || echo "CLI exited, returning to shell"
+        /usr/local/bin/cli
+        CLI_STATUS=$?
+        if [ $CLI_STATUS -eq 0 ]; then
+            exit 0
+        fi
+        echo "CLI exited with status $CLI_STATUS, dropping to shell"
     fi
 fi
