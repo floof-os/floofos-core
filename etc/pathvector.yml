@@ -1,6 +1,5 @@
 asn: 65000
 router-id: 127.0.0.1
-default-route: false
 
 kernel:
   learn: true
