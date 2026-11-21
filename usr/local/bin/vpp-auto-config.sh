@@ -144,6 +144,118 @@ get_pci_function() {
     echo "$PCI" | cut -d'.' -f2
 }
 
+NIC_SPEED_DIR="/run/floofos/nic-speed"
+NIC_SLOT_FILE="/etc/vpp/nic-slots"
+INTERFACE_CONFIG_FILES="/etc/vpp/config/head.vpp /etc/vpp/config/vppcfg.vpp /etc/vpp/config/tail.vpp /etc/vpp/dataplane.yaml /etc/bird/manual-static.conf"
+
+load_nic_slots() {
+    [ -f "$NIC_SLOT_FILE" ] || return 0
+    local SLOT CARD
+    while read -r SLOT CARD; do
+        [ -n "$SLOT" ] && [[ "$CARD" =~ ^[0-9]+$ ]] || continue
+        SLOT_TO_CARD[$SLOT]=$CARD
+        [ "$CARD" -ge "$NEXT_CARD_ID" ] && NEXT_CARD_ID=$((CARD + 1))
+    done < "$NIC_SLOT_FILE"
+}
+
+save_nic_slots() {
+    local SLOT
+    for SLOT in "${!SLOT_TO_CARD[@]}"; do
+        echo "$SLOT ${SLOT_TO_CARD[$SLOT]}"
+    done | sort > "$NIC_SLOT_FILE"
+}
+
+reconcile_interface_config() {
+    [ ${#NIC_VPP_NAME[@]} -gt 0 ] || return 0
+    NIC_NAMES="${NIC_VPP_NAME[*]}" perl -e '
+        my %current = map { /^[a-z]+-(\d+-\d+)$/ ? ($1 => $_) : () } split " ", $ENV{NIC_NAMES};
+        my $name = qr/(?<![\w\/-])(?:ge|mge|xe|et)-(\d+-\d+)(?![\w\/-])/;
+        for my $file (@ARGV) {
+            open(my $in, "<", $file) or next;
+            my @old = <$in>;
+            close($in);
+            my @new;
+            for my $line (@old) {
+                my $eol = $line =~ /\n$/ ? "\n" : "";
+                chomp(my $text = $line);
+                $text =~ s/^comment \{ floofos-absent: (.*) \}$/$1/;
+                $text =~ s/$name/exists $current{$1} ? $current{$1} : $&/ge;
+                if ($file =~ /\.vpp$/ && grep { !exists $current{$_} } $text =~ /$name/g) {
+                    $text = "comment { floofos-absent: $text }";
+                }
+                push @new, $text . $eol;
+            }
+            next if join("", @new) eq join("", @old);
+            my $mode = (stat($file))[2] & 07777;
+            open(my $backup, ">", "$file.pre-boot") or next;
+            print $backup @old;
+            close($backup);
+            open(my $out, ">", "$file.tmp") or next;
+            print $out @new;
+            close($out);
+            chmod($mode, "$file.tmp");
+            rename("$file.tmp", $file);
+            print "Interface config updated: $file\n";
+        }
+    ' $INTERFACE_CONFIG_FILES
+}
+
+nic_speed_from_text() {
+    lspci -vmm -s "$1" 2>/dev/null \
+        | sed -n 's/^S\{0,1\}Device:[[:space:]]*//p' \
+        | grep -oE '(^|[^0-9A-Za-wyz.])((800|400|200|100|56|50|40|25|20|10|5|2\.5)[ -]?G|2500)' \
+        | grep -oE '[0-9.]+' \
+        | awk '{
+            speed = ($1 < 1000) ? $1 * 1000 : $1
+            if (speed > max) max = speed
+        }
+        END { if (max > 0) print max }'
+}
+
+nic_speed_from_pcie() {
+    local DEVICE="/sys/bus/pci/devices/$1"
+    local RATE=$(sed -n 's/^\([0-9.]*\) GT\/s.*/\1/p' "$DEVICE/max_link_speed" 2>/dev/null)
+    local WIDTH=$(cat "$DEVICE/max_link_width" 2>/dev/null)
+    [ -n "$RATE" ] && [ -n "$WIDTH" ] || return
+    awk -v rate="$RATE" -v width="$WIDTH" 'BEGIN {
+        bandwidth = rate * width
+        if (bandwidth >= 450) print 400000
+        else if (bandwidth >= 230) print 200000
+        else if (bandwidth >= 110) print 100000
+    }'
+}
+
+nic_speed_class() {
+    local CLASS
+    for CLASS in 400000 200000 100000 50000 40000 25000 10000 2500; do
+        if [ "$1" -ge "$CLASS" ]; then
+            echo "$CLASS"
+            return
+        fi
+    done
+    echo 1000
+}
+
+detect_nic_speed() {
+    local SPEED=""
+    [ -s "$NIC_SPEED_DIR/$1" ] && SPEED=$(cat "$NIC_SPEED_DIR/$1")
+    [ -z "$SPEED" ] && SPEED=$(nic_speed_from_text "$1")
+    [ -z "$SPEED" ] && SPEED=$(nic_speed_from_pcie "$1")
+    nic_speed_class "${SPEED:-1000}"
+}
+
+nic_speed_prefix() {
+    if [ "$1" -ge 25000 ]; then
+        echo "et"
+    elif [ "$1" -ge 10000 ]; then
+        echo "xe"
+    elif [ "$1" -ge 2500 ]; then
+        echo "mge"
+    else
+        echo "ge"
+    fi
+}
+
 PCI_DEVICES=""
 for dev in /sys/class/net/*/device; do
     [ -L "$dev" ] || continue
@@ -152,13 +264,9 @@ for dev in /sys/class/net/*/device; do
     PCI=$(get_pci_address "$dev")
     [ -n "$PCI" ] && echo "$PCI" | grep -qE '^[0-9a-f]{4}:' && PCI_DEVICES="$PCI_DEVICES $PCI"
 done
+PCI_DEVICES="$PCI_DEVICES $(lspci -D | grep -E 'Ethernet|Network' | awk '{print $1}')"
 PCI_DEVICES=$(echo $PCI_DEVICES | tr ' ' '\n' | sort -u | tr '\n' ' ')
 NIC_COUNT=$(echo "$PCI_DEVICES" | wc -w)
-
-[ $NIC_COUNT -eq 0 ] && {
-    PCI_DEVICES=$(lspci -D | grep -E 'Ethernet|Network' | awk '{print $1}')
-    NIC_COUNT=$(echo "$PCI_DEVICES" | wc -w)
-}
 
 declare -A NIC_SPEEDS
 declare -A NIC_NUMA
@@ -171,21 +279,11 @@ declare -A SLOT_TO_CARD
 MAX_NIC_SPEED=0
 TOTAL_BANDWIDTH=0
 NEXT_CARD_ID=1
+load_nic_slots
 
 for PCI in $PCI_DEVICES; do
-    NIC_NAME=$(lspci -s $PCI 2>/dev/null | grep -oE '(2\.5G|2500|10G|25G|40G|50G|100G|200G|400G)' | head -1)
-    
-    case "$NIC_NAME" in
-        *400G*) SPEED=400000; SPEED_PREFIX="400GE" ;;
-        *200G*) SPEED=200000; SPEED_PREFIX="200GE" ;;
-        *100G*) SPEED=100000; SPEED_PREFIX="100GE" ;;
-        *50G*)  SPEED=50000;  SPEED_PREFIX="50GE" ;;
-        *40G*)  SPEED=40000;  SPEED_PREFIX="40GE" ;;
-        *25G*)  SPEED=25000;  SPEED_PREFIX="25GE" ;;
-        *10G*)  SPEED=10000;  SPEED_PREFIX="10GE" ;;
-        *2.5G*|*2500*) SPEED=2500; SPEED_PREFIX="2.5GE" ;;
-        *)      SPEED=1000;   SPEED_PREFIX="GE" ;;
-    esac
+    SPEED=$(detect_nic_speed "$PCI")
+    SPEED_PREFIX=$(nic_speed_prefix "$SPEED")
     
     NIC_SPEEDS[$PCI]=$SPEED
     TOTAL_BANDWIDTH=$((TOTAL_BANDWIDTH + SPEED))
@@ -202,27 +300,16 @@ for PCI in $PCI_DEVICES; do
     pci_slot=$(get_pci_slot "$PCI")
     pci_func=$(get_pci_function "$PCI")
     
-    bus_num=$(echo "$pci_slot" | cut -d':' -f1)
-    dev_num=$(echo "$pci_slot" | cut -d':' -f2)
-    
-    if [ "$bus_num" = "00" ]; then
-        dev_num_raw=$(echo "$dev_num" | sed 's/^0*//')
-        [ -z "$dev_num_raw" ] && dev_num_raw=0
-        NIC_CARD_ID[$PCI]=$dev_num_raw
-    else
-        if [ -z "${SLOT_TO_CARD[$pci_slot]}" ]; then
-            SLOT_TO_CARD[$pci_slot]=$NEXT_CARD_ID
-            NEXT_CARD_ID=$((NEXT_CARD_ID + 1))
-        fi
-        NIC_CARD_ID[$PCI]=${SLOT_TO_CARD[$pci_slot]}
+    if [ -z "${SLOT_TO_CARD[$pci_slot]}" ]; then
+        SLOT_TO_CARD[$pci_slot]=$NEXT_CARD_ID
+        NEXT_CARD_ID=$((NEXT_CARD_ID + 1))
     fi
+    NIC_CARD_ID[$PCI]=${SLOT_TO_CARD[$pci_slot]}
     
     NIC_PORT_IDX[$PCI]=$pci_func
     
-    NIC_VPP_NAME[$PCI]="${SPEED_PREFIX}${NIC_CARD_ID[$PCI]}/${numa_node}/${pci_func}"
-    
-    speed_lower=$(echo "$SPEED_PREFIX" | tr '[:upper:]' '[:lower:]')
-    NIC_LINUX_NAME[$PCI]="${speed_lower}-${NIC_CARD_ID[$PCI]}-${numa_node}-${pci_func}"
+    NIC_VPP_NAME[$PCI]="${SPEED_PREFIX}-${NIC_CARD_ID[$PCI]}-${pci_func}"
+    NIC_LINUX_NAME[$PCI]="${NIC_VPP_NAME[$PCI]}"
     
     NUMA_NIC_COUNT[$numa_node]=$((${NUMA_NIC_COUNT[$numa_node]} + 1))
     NUMA_NIC_LIST[$numa_node]="${NUMA_NIC_LIST[$numa_node]} $PCI"
@@ -242,6 +329,9 @@ for PCI in $PCI_DEVICES; do
     
     echo "NIC $PCI: ${NIC_VPP_NAME[$PCI]} (${SPEED}Mbps, NUMA $numa_node)"
 done
+
+save_nic_slots
+reconcile_interface_config
 
 echo "Total bandwidth: ${TOTAL_BANDWIDTH}Mbps across $NIC_COUNT NICs"
 for node in $(seq 0 $((NUMA_NODES-1))); do
@@ -851,11 +941,15 @@ bind_to_dpdk() {
         [ -d "$net" ] && IFACE=$(basename "$net") && break
     done
     
-    [ -n "$IFACE" ] && ip link set "$IFACE" down 2>/dev/null || true
-    
     local CURRENT_DRIVER=""
     [ -L "/sys/bus/pci/devices/$PCI_ADDR/driver" ] && \
         CURRENT_DRIVER=$(basename $(readlink /sys/bus/pci/devices/$PCI_ADDR/driver))
+    
+    case "$CURRENT_DRIVER" in
+        mlx4_core|mlx5_core) return 0 ;;
+    esac
+    
+    [ -n "$IFACE" ] && ip link set "$IFACE" down 2>/dev/null || true
     
     [ "$CURRENT_DRIVER" = "vfio-pci" ] || [ "$CURRENT_DRIVER" = "uio_pci_generic" ] && return 0
     

@@ -9,7 +9,7 @@
 Description=VPP Auto Configuration
 After=vpp-dpdk-bind.service netns-dataplane.service
 Requires=vpp-dpdk-bind.service
-Before=vpp.service
+Before=vpp.service bird-dataplane.service
 
 [Service]
 Type=oneshot
