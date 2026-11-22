@@ -146,7 +146,7 @@ get_pci_function() {
 
 NIC_SPEED_DIR="/run/floofos/nic-speed"
 NIC_SLOT_FILE="/etc/vpp/nic-slots"
-INTERFACE_CONFIG_FILES="/etc/vpp/config/head.vpp /etc/vpp/config/vppcfg.vpp /etc/vpp/config/tail.vpp /etc/vpp/dataplane.yaml /etc/bird/manual-static.conf"
+INTERFACE_CONFIG_FILES="/etc/vpp/config/head.vpp /etc/vpp/config/vppcfg.vpp /etc/vpp/config/tail.vpp /etc/vpp/dataplane.yaml /etc/floofctl/routing.conf /etc/pathvector.yml /etc/bird/bird.conf /etc/bird/manual-floofos-ospf.conf /etc/bird/AS*.conf"
 
 load_nic_slots() {
     [ -f "$NIC_SLOT_FILE" ] || return 0

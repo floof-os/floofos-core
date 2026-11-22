@@ -1,5 +1,4 @@
-asn: 65000
+asn: 4200000000
 router-id: 127.0.0.1
-
-kernel:
-  learn: true
+rpki-enable: false
+default-route: false

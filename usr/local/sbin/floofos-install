@@ -175,6 +175,7 @@ if [ "$PRESERVE_CONFIG" = "true" ]; then
     mkdir -p "$MOUNT_DIR/etc/floofos-config/backups"
     mkdir -p "$MOUNT_DIR/etc/vpp/config"
     mkdir -p "$MOUNT_DIR/etc/nftables.d"
+    mkdir -p "$MOUNT_DIR/etc/floofctl" "$MOUNT_DIR/etc/bird"
     
     if [ -d /etc/floofos-config ]; then
         cp -a /etc/floofos-config/. "$MOUNT_DIR/etc/floofos-config/"
@@ -184,12 +185,16 @@ if [ "$PRESERVE_CONFIG" = "true" ]; then
         COMMIT_DIR="/etc/floofos-config/commits/$CONFIG_COMMIT"
         
         [ -f "$COMMIT_DIR/pathvector.yml" ] && cp "$COMMIT_DIR/pathvector.yml" "$MOUNT_DIR/etc/pathvector.yml"
+        [ -f "$COMMIT_DIR/routing.conf" ] && cp "$COMMIT_DIR/routing.conf" "$MOUNT_DIR/etc/floofctl/routing.conf"
+        [ -f "$COMMIT_DIR/manual-floofos-ospf.conf" ] && cp "$COMMIT_DIR/manual-floofos-ospf.conf" "$MOUNT_DIR/etc/bird/manual-floofos-ospf.conf"
         [ -f "$COMMIT_DIR/head.vpp" ] && cp "$COMMIT_DIR/head.vpp" "$MOUNT_DIR/etc/vpp/config/head.vpp"
         [ -f "$COMMIT_DIR/vppcfg.vpp" ] && cp "$COMMIT_DIR/vppcfg.vpp" "$MOUNT_DIR/etc/vpp/config/vppcfg.vpp"
         [ -f "$COMMIT_DIR/tail.vpp" ] && cp "$COMMIT_DIR/tail.vpp" "$MOUNT_DIR/etc/vpp/config/tail.vpp"
         [ -f "$COMMIT_DIR/dataplane.yaml" ] && cp "$COMMIT_DIR/dataplane.yaml" "$MOUNT_DIR/etc/vpp/dataplane.yaml"
     else
         [ -f /etc/pathvector.yml ] && cp /etc/pathvector.yml "$MOUNT_DIR/etc/pathvector.yml"
+        [ -f /etc/floofctl/routing.conf ] && cp /etc/floofctl/routing.conf "$MOUNT_DIR/etc/floofctl/routing.conf"
+        [ -f /etc/bird/manual-floofos-ospf.conf ] && cp /etc/bird/manual-floofos-ospf.conf "$MOUNT_DIR/etc/bird/manual-floofos-ospf.conf"
         [ -f /etc/vpp/config/head.vpp ] && cp /etc/vpp/config/head.vpp "$MOUNT_DIR/etc/vpp/config/head.vpp"
         [ -f /etc/vpp/config/vppcfg.vpp ] && cp /etc/vpp/config/vppcfg.vpp "$MOUNT_DIR/etc/vpp/config/vppcfg.vpp"
         [ -f /etc/vpp/config/tail.vpp ] && cp /etc/vpp/config/tail.vpp "$MOUNT_DIR/etc/vpp/config/tail.vpp"
