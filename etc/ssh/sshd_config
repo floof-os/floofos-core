@@ -29,6 +29,7 @@ ChallengeResponseAuthentication no
 UsePAM yes
 
 X11Forwarding no
+DisableForwarding yes
 PrintMotd no
 PrintLastLog no
 

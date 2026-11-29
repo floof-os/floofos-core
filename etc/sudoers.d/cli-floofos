@@ -5,7 +5,4 @@
 # it under the terms of the GNU General Public License as published by
 # the Free Software Foundation, either version 3 of the License.
 
-floofos ALL=(ALL) NOPASSWD: /usr/local/bin/cli
-floofos ALL=(ALL) NOPASSWD: /usr/sbin/vppctl
-floofos ALL=(ALL) NOPASSWD: /usr/sbin/ip netns exec dataplane /usr/sbin/birdc
-floofos ALL=(ALL) NOPASSWD: /etc/vppcfg/.venv/bin/vppcfg
+floofos ALL=(root) NOPASSWD: /sbin/ip netns exec dataplane /usr/bin/floof-cli, /sbin/ip netns exec dataplane /usr/bin/floof-cli *

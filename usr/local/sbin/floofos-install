@@ -191,6 +191,9 @@ if [ "$PRESERVE_CONFIG" = "true" ]; then
         [ -f "$COMMIT_DIR/vppcfg.vpp" ] && cp "$COMMIT_DIR/vppcfg.vpp" "$MOUNT_DIR/etc/vpp/config/vppcfg.vpp"
         [ -f "$COMMIT_DIR/tail.vpp" ] && cp "$COMMIT_DIR/tail.vpp" "$MOUNT_DIR/etc/vpp/config/tail.vpp"
         [ -f "$COMMIT_DIR/dataplane.yaml" ] && cp "$COMMIT_DIR/dataplane.yaml" "$MOUNT_DIR/etc/vpp/dataplane.yaml"
+        [ -f "$COMMIT_DIR/firewall.conf" ] && cp "$COMMIT_DIR/firewall.conf" "$MOUNT_DIR/etc/floofctl/firewall.conf"
+        [ -f "$COMMIT_DIR/firewall.json" ] && cp "$COMMIT_DIR/firewall.json" "$MOUNT_DIR/etc/floofctl/firewall.json"
+        [ -f "$COMMIT_DIR/firewall.vpp" ] && cp "$COMMIT_DIR/firewall.vpp" "$MOUNT_DIR/etc/vpp/config/firewall.vpp"
     else
         [ -f /etc/pathvector.yml ] && cp /etc/pathvector.yml "$MOUNT_DIR/etc/pathvector.yml"
         [ -f /etc/floofctl/routing.conf ] && cp /etc/floofctl/routing.conf "$MOUNT_DIR/etc/floofctl/routing.conf"
@@ -199,9 +202,14 @@ if [ "$PRESERVE_CONFIG" = "true" ]; then
         [ -f /etc/vpp/config/vppcfg.vpp ] && cp /etc/vpp/config/vppcfg.vpp "$MOUNT_DIR/etc/vpp/config/vppcfg.vpp"
         [ -f /etc/vpp/config/tail.vpp ] && cp /etc/vpp/config/tail.vpp "$MOUNT_DIR/etc/vpp/config/tail.vpp"
         [ -f /etc/vpp/dataplane.yaml ] && cp /etc/vpp/dataplane.yaml "$MOUNT_DIR/etc/vpp/dataplane.yaml"
+        [ -f /etc/floofctl/firewall.conf ] && cp /etc/floofctl/firewall.conf "$MOUNT_DIR/etc/floofctl/firewall.conf"
+        [ -f /etc/floofctl/firewall.json ] && cp /etc/floofctl/firewall.json "$MOUNT_DIR/etc/floofctl/firewall.json"
+        [ -f /etc/vpp/config/firewall.vpp ] && cp /etc/vpp/config/firewall.vpp "$MOUNT_DIR/etc/vpp/config/firewall.vpp"
     fi
     
+    [ -s "$MOUNT_DIR/etc/vpp/config/tail.vpp" ] || echo 'comment { FloofOS saved VPP commands, written by floof-cli at commit }' > "$MOUNT_DIR/etc/vpp/config/tail.vpp"
     [ -d /etc/nftables.d ] && cp -a /etc/nftables.d/. "$MOUNT_DIR/etc/nftables.d/"
+    [ -n "$COMMIT_DIR" ] && [ -f "$COMMIT_DIR/floofos.nft" ] && cp "$COMMIT_DIR/floofos.nft" "$MOUNT_DIR/etc/nftables.d/floofos.nft"
     [ -f /etc/floofctl/users.json ] && cp /etc/floofctl/users.json "$MOUNT_DIR/etc/floofctl/users.json"
     
     cat > "$MOUNT_DIR/etc/systemd/system/floofos-config-restore.service" <<'EOFSERVICE'
@@ -288,4 +296,4 @@ echo ""
 echo "FloofOS installation on disk completed successfully"
 echo ""
 echo "Remove the installation media and reboot the system"
-echo "To reboot now, enter configuration mode 'configure' and type 'system reboot'"
+echo "To reboot now, type 'system reboot'"

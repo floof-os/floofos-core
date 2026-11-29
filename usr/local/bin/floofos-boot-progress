@@ -1,0 +1,112 @@
+#!/bin/bash
+
+# FloofOS - Fast Line-rate Offload On Fabric Operating System
+# Copyright (C) 2025 FloofOS Networks <dev@floofos.io>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License.
+
+echo "" > /etc/sudoers.d/live 2>/dev/null || true
+
+case "$(systemctl is-system-running 2>/dev/null)" in
+    initializing|starting) ;;
+    *) exit 0 ;;
+esac
+
+CONSOLES=()
+[ -c /dev/tty1 ] && CONSOLES+=(/dev/tty1)
+if grep -qw ttyS0 /sys/class/tty/console/active 2>/dev/null && [ -c /dev/ttyS0 ]; then
+    CONSOLES+=(/dev/ttyS0)
+fi
+[ ${#CONSOLES[@]} -gt 0 ] || exit 0
+
+COLUMN=36
+
+say() {
+    local console
+    for console in "${CONSOLES[@]}"; do
+        printf "$@" >> "$console" 2>/dev/null || true
+    done
+}
+
+unit_state() {
+    local key value active="" result="" started="0" job=""
+    while IFS='=' read -r key value; do
+        case "$key" in
+            ActiveState) active=$value ;;
+            Result) result=$value ;;
+            ExecMainStartTimestampMonotonic) started=$value ;;
+            Job) job=$value ;;
+        esac
+    done < <(systemctl show "$1" -p ActiveState -p Result -p ExecMainStartTimestampMonotonic -p Job 2>/dev/null)
+
+    case "$active" in
+        active) echo done ;;
+        failed) echo failed ;;
+        inactive)
+            if [ -n "$result" ] && [ "$result" != success ]; then
+                echo failed
+            elif [ "${started:-0}" != 0 ]; then
+                echo done
+            elif [ -z "$job" ]; then
+                echo failed
+            else
+                echo wait
+            fi
+            ;;
+        *) echo wait ;;
+    esac
+}
+
+stage() {
+    local label=$1 unit=$2 timeout=$3
+    [ "$(systemctl show "$unit" -p LoadState --value 2>/dev/null)" = loaded ] || return 0
+    case "$(systemctl is-enabled "$unit" 2>/dev/null)" in
+        enabled|enabled-runtime|static|indirect|generated|alias) ;;
+        *) return 0 ;;
+    esac
+
+    local room=$((COLUMN - ${#label} - 1)) dots=0 elapsed=0 state
+    say '%s ' "$label"
+    while :; do
+        state=$(unit_state "$unit")
+        [ "$state" = wait ] || break
+        if [ "$elapsed" -ge "$timeout" ]; then
+            state=timeout
+            break
+        fi
+        sleep 1
+        elapsed=$((elapsed + 1))
+        if [ "$dots" -lt "$room" ]; then
+            say '.'
+            dots=$((dots + 1))
+        fi
+    done
+    while [ "$dots" -lt "$room" ]; do
+        say '.'
+        dots=$((dots + 1))
+    done
+
+    case "$state" in
+        done) say ' done\n' ;;
+        failed) say ' FAILED\n' ;;
+        *) say ' TIMEOUT\n' ;;
+    esac
+}
+
+VERSION=$(cat /etc/floofos-release 2>/dev/null)
+say '\nFloofOS %s (%s) starting\n' "${VERSION:-unknown}" "$(dpkg --print-architecture 2>/dev/null)"
+
+stage "Checking filesystems" local-fs.target 30
+stage "Loading network drivers" vpp-dpdk-bind.service 30
+stage "Creating dataplane namespace" netns-dataplane.service 15
+stage "Configuring dataplane" vpp-auto-config.service 60
+stage "Starting dataplane VPP" vpp.service 90
+stage "Starting routing daemon BIRD" bird-dataplane.service 30
+stage "Applying firewall rules" nftables-dataplane.service 15
+stage "Starting SSH server" ssh-dataplane.service 15
+stage "Starting time synchronization" chrony-dataplane.service 15
+stage "Starting SNMP agent" snmpd-dataplane.service 15
+
+say '\n'

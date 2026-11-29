@@ -24,3 +24,15 @@
     delaycompress
     copytruncate
 }
+
+/var/log/floofos/messages {
+    weekly
+    rotate 12
+    missingok
+    notifempty
+    compress
+    delaycompress
+    postrotate
+        /usr/lib/rsyslog/rsyslog-rotate
+    endscript
+}

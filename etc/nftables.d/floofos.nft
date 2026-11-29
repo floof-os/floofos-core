@@ -1,0 +1,56 @@
+#!/usr/sbin/nft -f
+
+# FloofOS - Fast Line-rate Offload On Fabric Operating System
+# Copyright (C) 2025 FloofOS Networks <dev@floofos.io>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License.
+
+table inet floofos
+delete table inet floofos
+
+table inet floofos {
+	set blacklist4 {
+		type ipv4_addr
+		flags timeout
+	}
+
+	set blacklist6 {
+		type ipv6_addr
+		flags timeout
+	}
+
+	chain terms {
+	}
+
+	chain system {
+		meta l4proto ipv6-icmp icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, nd-redirect } counter accept comment "system ndp"
+		meta l4proto ipv6-icmp icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } counter accept comment "system icmpv6"
+		meta l4proto ipv6-icmp icmpv6 type echo-request limit rate 10/second counter accept comment "system ping"
+		meta l4proto icmp icmp type { destination-unreachable, time-exceeded, parameter-problem } counter accept comment "system icmp"
+		meta l4proto icmp icmp type echo-request limit rate 10/second counter accept comment "system ping"
+		tcp dport 22 ct state new limit rate 5/minute counter accept comment "system ssh"
+	}
+
+	chain input {
+		type filter hook input priority filter; policy drop;
+		iif "lo" accept
+		ip saddr @blacklist4 counter drop comment "login protection"
+		ip6 saddr @blacklist6 counter drop comment "login protection"
+		ct state established,related accept
+		ct state invalid counter drop comment "invalid"
+		jump terms
+		jump system
+		limit rate 10/second burst 20 packets log prefix "floofos-drop: " level info
+		counter comment "default-action"
+	}
+
+	chain forward {
+		type filter hook forward priority filter; policy accept;
+	}
+
+	chain output {
+		type filter hook output priority filter; policy accept;
+	}
+}

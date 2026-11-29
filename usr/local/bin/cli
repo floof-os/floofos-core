@@ -29,14 +29,15 @@ else
     CLI_ARGS+=("--cli-session=0")
 fi
 
-CLI_ARGS+=("--login-user=${SUDO_USER:-$USER}")
-
 if [ -n "$SSH_CLIENT" ]; then
     CLI_ARGS+=("--ssh-client=$SSH_CLIENT")
 fi
 
-if [ "$(id -u)" -eq 0 ]; then
-    /sbin/ip netns exec dataplane /usr/bin/floof-cli "${CLI_ARGS[@]}" "$@"
-else
-    sudo /sbin/ip netns exec dataplane /usr/bin/floof-cli "${CLI_ARGS[@]}" "$@"
+if [ "$1" = "-c" ]; then
+    CLI_ARGS+=("-c" "$2")
 fi
+
+if [ "$(id -u)" -eq 0 ]; then
+    exec /sbin/ip netns exec dataplane /usr/bin/floof-cli "${CLI_ARGS[@]}"
+fi
+exec sudo /sbin/ip netns exec dataplane /usr/bin/floof-cli "${CLI_ARGS[@]}"
