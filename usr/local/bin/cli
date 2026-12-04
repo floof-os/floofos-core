@@ -33,6 +33,10 @@ if [ -n "$SSH_CLIENT" ]; then
     CLI_ARGS+=("--ssh-client=$SSH_CLIENT")
 fi
 
+if LOGIN_TTY=$(tty 2>/dev/null); then
+    CLI_ARGS+=("--login-tty=$LOGIN_TTY")
+fi
+
 if [ "$1" = "-c" ]; then
     CLI_ARGS+=("-c" "$2")
 fi

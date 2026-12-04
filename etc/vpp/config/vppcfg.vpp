@@ -1,1 +1,3 @@
-
+create loopback interface instance 0
+lcp create loop0 host-if loop0
+set interface state loop0 up
