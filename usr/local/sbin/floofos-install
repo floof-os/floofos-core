@@ -69,7 +69,42 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
-echo "[1/9] Unmounting existing partitions..."
+MEDIUM="/run/live/medium/live"
+for file in vmlinuz initrd.img filesystem.squashfs; do
+    if [ ! -f "$MEDIUM/$file" ]; then
+        echo "Error: $MEDIUM/$file not found, start the installer from the FloofOS ISO"
+        exit 1
+    fi
+done
+
+VERSION="$(cat /etc/floofos-release 2>/dev/null || true)"
+if ! [[ "$VERSION" =~ ^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$ ]]; then
+    echo "Error: cannot read the FloofOS version from /etc/floofos-release"
+    exit 1
+fi
+
+partition() {
+    case "$DISK" in
+        *[0-9]) echo "${DISK}p$1" ;;
+        *) echo "${DISK}$1" ;;
+    esac
+}
+
+PERSIST="/mnt/floofos-install"
+IMAGE="/mnt/floofos-image"
+TARGET="/mnt/floofos-root"
+EFI_DIR="/mnt/floofos-efi"
+
+cleanup() {
+    for dir in "$EFI_DIR" "$TARGET" "$IMAGE" "$PERSIST"; do
+        if mountpoint -q "$dir" 2>/dev/null; then
+            umount "$dir" || true
+        fi
+    done
+}
+trap cleanup EXIT
+
+echo "[1/8] Unmounting existing partitions..."
 umount ${DISK}* 2>/dev/null || true
 swapoff ${DISK}* 2>/dev/null || true
 
@@ -78,59 +113,50 @@ if [ -d /sys/firmware/efi ]; then
     IS_UEFI="true"
 fi
 
-echo "[2/9] Creating partition table..."
+echo "[2/8] Creating partition table..."
 parted -s "$DISK" mklabel gpt
+parted -s "$DISK" mkpart grub 1MiB 3MiB
+parted -s "$DISK" set 1 bios_grub on
+parted -s "$DISK" mkpart efi fat32 3MiB 259MiB
+parted -s "$DISK" set 2 esp on
+parted -s "$DISK" mkpart floofos ext4 259MiB 100%
+partprobe "$DISK" 2>/dev/null || true
+udevadm settle 2>/dev/null || sleep 2
 
-if [ "$IS_UEFI" = "true" ]; then
-    parted -s "$DISK" mkpart primary fat32 1MiB 513MiB
-    parted -s "$DISK" set 1 esp on
-    parted -s "$DISK" mkpart primary ext4 513MiB 100%
-else
-    parted -s "$DISK" mkpart grub 1MiB 3MiB
-    parted -s "$DISK" set 1 bios_grub on
-    parted -s "$DISK" mkpart primary ext4 3MiB 100%
-fi
-
-sleep 2
-
-if [[ "$DISK" == *"nvme"* ]]; then
-    if [ "$IS_UEFI" = "true" ]; then
-        EFI_PART="${DISK}p1"
-        ROOT_PART="${DISK}p2"
-    else
-        ROOT_PART="${DISK}p2"
+EFI_PART="$(partition 2)"
+ROOT_PART="$(partition 3)"
+for part in "$EFI_PART" "$ROOT_PART"; do
+    if [ ! -b "$part" ]; then
+        echo "Error: partition $part did not appear"
+        exit 1
     fi
-else
-    if [ "$IS_UEFI" = "true" ]; then
-        EFI_PART="${DISK}1"
-        ROOT_PART="${DISK}2"
-    else
-        ROOT_PART="${DISK}2"
-    fi
+done
+
+echo "[3/8] Formatting partitions..."
+mkfs.fat -F32 -n FLOOFOS-EFI "$EFI_PART" >/dev/null
+mkfs.ext4 -F -q -L FLOOFOS "$ROOT_PART"
+UUID="$(blkid -s UUID -o value "$ROOT_PART")"
+if [ -z "$UUID" ]; then
+    echo "Error: cannot read the UUID of $ROOT_PART"
+    exit 1
 fi
 
-echo "[3/9] Formatting partitions..."
-if [ "$IS_UEFI" = "true" ]; then
-    mkfs.fat -F32 "$EFI_PART"
-fi
-mkfs.ext4 -F -L floofos-root "$ROOT_PART"
+echo "[4/8] Copying FloofOS $VERSION..."
+mkdir -p "$PERSIST"
+mount "$ROOT_PART" "$PERSIST"
+BASE="$PERSIST/boot/$VERSION"
+mkdir -p "$BASE/rw/upper" "$BASE/rw/work"
+cp "$MEDIUM/vmlinuz" "$BASE/vmlinuz"
+cp "$MEDIUM/initrd.img" "$BASE/initrd.img"
+cp "$MEDIUM/filesystem.squashfs" "$BASE/$VERSION.squashfs"
 
-echo "[4/9] Mounting target filesystem..."
-MOUNT_DIR="/mnt/floofos-install"
-mkdir -p "$MOUNT_DIR"
-mount "$ROOT_PART" "$MOUNT_DIR"
-if [ "$IS_UEFI" = "true" ]; then
-    mkdir -p "$MOUNT_DIR/boot/efi"
-    mount "$EFI_PART" "$MOUNT_DIR/boot/efi"
-fi
+echo "[5/8] Configuring system..."
+mkdir -p "$IMAGE" "$TARGET"
+mount -t squashfs -o ro,loop "$BASE/$VERSION.squashfs" "$IMAGE"
+mount -t overlay overlay -o "lowerdir=$IMAGE,upperdir=$BASE/rw/upper,workdir=$BASE/rw/work" "$TARGET"
 
-echo "[5/9] Copying system files..."
-rsync -aAXv --exclude={"/dev/*","/proc/*","/sys/*","/tmp/*","/run/*","/mnt/*","/media/*","/lost+found","/swapfile"} / "$MOUNT_DIR/" 2>/dev/null
-
-echo "[6/9] Configuring system..."
-
-echo "$HOSTNAME" > "$MOUNT_DIR/etc/hostname"
-cat > "$MOUNT_DIR/etc/hosts" <<EOF
+echo "$HOSTNAME" > "$TARGET/etc/hostname"
+cat > "$TARGET/etc/hosts" <<EOF
 127.0.0.1   localhost
 127.0.1.1   $HOSTNAME
 
@@ -139,80 +165,59 @@ ff02::1     ip6-allnodes
 ff02::2     ip6-allrouters
 EOF
 
-echo "floofos:$PASSWORD" | chroot "$MOUNT_DIR" chpasswd
-echo "root:$PASSWORD" | chroot "$MOUNT_DIR" chpasswd
-
-ROOT_UUID=$(blkid -s UUID -o value "$ROOT_PART")
-
-if [ "$IS_UEFI" = "true" ]; then
-    EFI_UUID=$(blkid -s UUID -o value "$EFI_PART")
-    cat > "$MOUNT_DIR/etc/fstab" <<EOF
-UUID=$ROOT_UUID   /           ext4    errors=remount-ro   0   1
-UUID=$EFI_UUID    /boot/efi   vfat    umask=0077          0   1
-EOF
-else
-    cat > "$MOUNT_DIR/etc/fstab" <<EOF
-UUID=$ROOT_UUID   /           ext4    errors=remount-ro   0   1
-EOF
-fi
+echo "floofos:$PASSWORD" | chroot "$TARGET" chpasswd
+echo "root:$PASSWORD" | chroot "$TARGET" chpasswd
 
 if [ "$CONSOLE" = "serial" ]; then
-    mkdir -p "$MOUNT_DIR/etc/default"
-    sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT="console=ttyS0,115200n8"/' "$MOUNT_DIR/etc/default/grub" 2>/dev/null || true
-    sed -i 's/^GRUB_TERMINAL=.*/GRUB_TERMINAL="serial console"/' "$MOUNT_DIR/etc/default/grub" 2>/dev/null || true
+    sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT="console=ttyS0,115200n8"/' "$TARGET/etc/default/grub" 2>/dev/null || true
+    sed -i 's/^GRUB_TERMINAL=.*/GRUB_TERMINAL="serial console"/' "$TARGET/etc/default/grub" 2>/dev/null || true
 fi
 
-chroot "$MOUNT_DIR" apt-get remove --purge -y live-boot live-boot-initramfs-tools live-config live-config-systemd 2>/dev/null || true
-chroot "$MOUNT_DIR" apt-get autoremove -y 2>/dev/null || true
-
-rm -f "$MOUNT_DIR/etc/live" 2>/dev/null || true
-rm -rf "$MOUNT_DIR/lib/live" 2>/dev/null || true
-
 if [ "$PRESERVE_CONFIG" = "true" ]; then
-    echo "[7/9] Preserving configuration..."
-    
-    mkdir -p "$MOUNT_DIR/etc/floofos-config/commits"
-    mkdir -p "$MOUNT_DIR/etc/floofos-config/backups"
-    mkdir -p "$MOUNT_DIR/etc/vpp/config"
-    mkdir -p "$MOUNT_DIR/etc/nftables.d"
-    mkdir -p "$MOUNT_DIR/etc/floofctl" "$MOUNT_DIR/etc/bird"
-    
+    echo "[6/8] Preserving configuration..."
+
+    mkdir -p "$TARGET/etc/floofos-config/commits"
+    mkdir -p "$TARGET/etc/floofos-config/backups"
+    mkdir -p "$TARGET/etc/vpp/config"
+    mkdir -p "$TARGET/etc/nftables.d"
+    mkdir -p "$TARGET/etc/floofctl" "$TARGET/etc/bird"
+
     if [ -d /etc/floofos-config ]; then
-        cp -a /etc/floofos-config/. "$MOUNT_DIR/etc/floofos-config/"
+        cp -a /etc/floofos-config/. "$TARGET/etc/floofos-config/"
     fi
-    
+
     if [ "$CONFIG_COMMIT" != "-1" ] && [ -d "/etc/floofos-config/commits/$CONFIG_COMMIT" ]; then
         COMMIT_DIR="/etc/floofos-config/commits/$CONFIG_COMMIT"
-        
-        [ -f "$COMMIT_DIR/pathvector.yml" ] && cp "$COMMIT_DIR/pathvector.yml" "$MOUNT_DIR/etc/pathvector.yml"
-        [ -f "$COMMIT_DIR/routing.conf" ] && cp "$COMMIT_DIR/routing.conf" "$MOUNT_DIR/etc/floofctl/routing.conf"
-        [ -f "$COMMIT_DIR/manual-floofos-ospf.conf" ] && cp "$COMMIT_DIR/manual-floofos-ospf.conf" "$MOUNT_DIR/etc/bird/manual-floofos-ospf.conf"
-        [ -f "$COMMIT_DIR/head.vpp" ] && cp "$COMMIT_DIR/head.vpp" "$MOUNT_DIR/etc/vpp/config/head.vpp"
-        [ -f "$COMMIT_DIR/vppcfg.vpp" ] && cp "$COMMIT_DIR/vppcfg.vpp" "$MOUNT_DIR/etc/vpp/config/vppcfg.vpp"
-        [ -f "$COMMIT_DIR/tail.vpp" ] && cp "$COMMIT_DIR/tail.vpp" "$MOUNT_DIR/etc/vpp/config/tail.vpp"
-        [ -f "$COMMIT_DIR/dataplane.yaml" ] && cp "$COMMIT_DIR/dataplane.yaml" "$MOUNT_DIR/etc/vpp/dataplane.yaml"
-        [ -f "$COMMIT_DIR/firewall.conf" ] && cp "$COMMIT_DIR/firewall.conf" "$MOUNT_DIR/etc/floofctl/firewall.conf"
-        [ -f "$COMMIT_DIR/firewall.json" ] && cp "$COMMIT_DIR/firewall.json" "$MOUNT_DIR/etc/floofctl/firewall.json"
-        [ -f "$COMMIT_DIR/firewall.vpp" ] && cp "$COMMIT_DIR/firewall.vpp" "$MOUNT_DIR/etc/vpp/config/firewall.vpp"
+
+        [ -f "$COMMIT_DIR/pathvector.yml" ] && cp "$COMMIT_DIR/pathvector.yml" "$TARGET/etc/pathvector.yml"
+        [ -f "$COMMIT_DIR/routing.conf" ] && cp "$COMMIT_DIR/routing.conf" "$TARGET/etc/floofctl/routing.conf"
+        [ -f "$COMMIT_DIR/manual-floofos-ospf.conf" ] && cp "$COMMIT_DIR/manual-floofos-ospf.conf" "$TARGET/etc/bird/manual-floofos-ospf.conf"
+        [ -f "$COMMIT_DIR/head.vpp" ] && cp "$COMMIT_DIR/head.vpp" "$TARGET/etc/vpp/config/head.vpp"
+        [ -f "$COMMIT_DIR/vppcfg.vpp" ] && cp "$COMMIT_DIR/vppcfg.vpp" "$TARGET/etc/vpp/config/vppcfg.vpp"
+        [ -f "$COMMIT_DIR/tail.vpp" ] && cp "$COMMIT_DIR/tail.vpp" "$TARGET/etc/vpp/config/tail.vpp"
+        [ -f "$COMMIT_DIR/dataplane.yaml" ] && cp "$COMMIT_DIR/dataplane.yaml" "$TARGET/etc/vpp/dataplane.yaml"
+        [ -f "$COMMIT_DIR/firewall.conf" ] && cp "$COMMIT_DIR/firewall.conf" "$TARGET/etc/floofctl/firewall.conf"
+        [ -f "$COMMIT_DIR/firewall.json" ] && cp "$COMMIT_DIR/firewall.json" "$TARGET/etc/floofctl/firewall.json"
+        [ -f "$COMMIT_DIR/firewall.vpp" ] && cp "$COMMIT_DIR/firewall.vpp" "$TARGET/etc/vpp/config/firewall.vpp"
     else
-        [ -f /etc/pathvector.yml ] && cp /etc/pathvector.yml "$MOUNT_DIR/etc/pathvector.yml"
-        [ -f /etc/floofctl/routing.conf ] && cp /etc/floofctl/routing.conf "$MOUNT_DIR/etc/floofctl/routing.conf"
-        [ -f /etc/bird/manual-floofos-ospf.conf ] && cp /etc/bird/manual-floofos-ospf.conf "$MOUNT_DIR/etc/bird/manual-floofos-ospf.conf"
-        [ -f /etc/vpp/config/head.vpp ] && cp /etc/vpp/config/head.vpp "$MOUNT_DIR/etc/vpp/config/head.vpp"
-        [ -f /etc/vpp/config/vppcfg.vpp ] && cp /etc/vpp/config/vppcfg.vpp "$MOUNT_DIR/etc/vpp/config/vppcfg.vpp"
-        [ -f /etc/vpp/config/tail.vpp ] && cp /etc/vpp/config/tail.vpp "$MOUNT_DIR/etc/vpp/config/tail.vpp"
-        [ -f /etc/vpp/dataplane.yaml ] && cp /etc/vpp/dataplane.yaml "$MOUNT_DIR/etc/vpp/dataplane.yaml"
-        [ -f /etc/floofctl/firewall.conf ] && cp /etc/floofctl/firewall.conf "$MOUNT_DIR/etc/floofctl/firewall.conf"
-        [ -f /etc/floofctl/firewall.json ] && cp /etc/floofctl/firewall.json "$MOUNT_DIR/etc/floofctl/firewall.json"
-        [ -f /etc/vpp/config/firewall.vpp ] && cp /etc/vpp/config/firewall.vpp "$MOUNT_DIR/etc/vpp/config/firewall.vpp"
+        [ -f /etc/pathvector.yml ] && cp /etc/pathvector.yml "$TARGET/etc/pathvector.yml"
+        [ -f /etc/floofctl/routing.conf ] && cp /etc/floofctl/routing.conf "$TARGET/etc/floofctl/routing.conf"
+        [ -f /etc/bird/manual-floofos-ospf.conf ] && cp /etc/bird/manual-floofos-ospf.conf "$TARGET/etc/bird/manual-floofos-ospf.conf"
+        [ -f /etc/vpp/config/head.vpp ] && cp /etc/vpp/config/head.vpp "$TARGET/etc/vpp/config/head.vpp"
+        [ -f /etc/vpp/config/vppcfg.vpp ] && cp /etc/vpp/config/vppcfg.vpp "$TARGET/etc/vpp/config/vppcfg.vpp"
+        [ -f /etc/vpp/config/tail.vpp ] && cp /etc/vpp/config/tail.vpp "$TARGET/etc/vpp/config/tail.vpp"
+        [ -f /etc/vpp/dataplane.yaml ] && cp /etc/vpp/dataplane.yaml "$TARGET/etc/vpp/dataplane.yaml"
+        [ -f /etc/floofctl/firewall.conf ] && cp /etc/floofctl/firewall.conf "$TARGET/etc/floofctl/firewall.conf"
+        [ -f /etc/floofctl/firewall.json ] && cp /etc/floofctl/firewall.json "$TARGET/etc/floofctl/firewall.json"
+        [ -f /etc/vpp/config/firewall.vpp ] && cp /etc/vpp/config/firewall.vpp "$TARGET/etc/vpp/config/firewall.vpp"
     fi
-    
-    [ -s "$MOUNT_DIR/etc/vpp/config/tail.vpp" ] || echo 'comment { FloofOS saved VPP commands, written by floof-cli at commit }' > "$MOUNT_DIR/etc/vpp/config/tail.vpp"
-    [ -d /etc/nftables.d ] && cp -a /etc/nftables.d/. "$MOUNT_DIR/etc/nftables.d/"
-    [ -n "$COMMIT_DIR" ] && [ -f "$COMMIT_DIR/floofos.nft" ] && cp "$COMMIT_DIR/floofos.nft" "$MOUNT_DIR/etc/nftables.d/floofos.nft"
-    [ -f /etc/floofctl/users.json ] && cp /etc/floofctl/users.json "$MOUNT_DIR/etc/floofctl/users.json"
-    
-    cat > "$MOUNT_DIR/etc/systemd/system/floofos-config-restore.service" <<'EOFSERVICE'
+
+    [ -s "$TARGET/etc/vpp/config/tail.vpp" ] || echo 'comment { FloofOS saved VPP commands, written by floof-cli at commit }' > "$TARGET/etc/vpp/config/tail.vpp"
+    [ -d /etc/nftables.d ] && cp -a /etc/nftables.d/. "$TARGET/etc/nftables.d/"
+    [ -n "$COMMIT_DIR" ] && [ -f "$COMMIT_DIR/floofos.nft" ] && cp "$COMMIT_DIR/floofos.nft" "$TARGET/etc/nftables.d/floofos.nft"
+    [ -f /etc/floofctl/users.json ] && cp /etc/floofctl/users.json "$TARGET/etc/floofctl/users.json"
+
+    cat > "$TARGET/etc/systemd/system/floofos-config-restore.service" <<'EOFSERVICE'
 [Unit]
 Description=FloofOS Configuration Restore
 After=vpp.service bird-dataplane.service
@@ -227,7 +232,7 @@ RemainAfterExit=yes
 WantedBy=multi-user.target
 EOFSERVICE
 
-    cat > "$MOUNT_DIR/usr/local/bin/floofos-config-restore.sh" <<'EOFRESTORE'
+    cat > "$TARGET/usr/local/bin/floofos-config-restore.sh" <<'EOFRESTORE'
 #!/bin/bash
 LOG="/var/log/floofos-config-restore.log"
 exec > >(tee -a "$LOG") 2>&1
@@ -251,49 +256,31 @@ systemctl daemon-reload 2>/dev/null || true
 exit 0
 EOFRESTORE
 
-    chmod +x "$MOUNT_DIR/usr/local/bin/floofos-config-restore.sh"
-    chroot "$MOUNT_DIR" systemctl enable floofos-config-restore.service 2>/dev/null || true
+    chmod +x "$TARGET/usr/local/bin/floofos-config-restore.sh"
+    chroot "$TARGET" systemctl enable floofos-config-restore.service 2>/dev/null || true
 else
-    echo "[7/9] Skipping configuration preservation..."
+    echo "[6/8] Skipping configuration preservation..."
 fi
 
-echo "[8/9] Installing bootloader..."
+echo "[7/8] Installing bootloader..."
+floof-cli --boot-menu --persist="$PERSIST" --uuid="$UUID" --grub-defaults="$TARGET/etc/default/grub" --default-image="$VERSION"
+umount "$TARGET"
+umount "$IMAGE"
 
-mount --bind /dev "$MOUNT_DIR/dev"
-mount --bind /dev/pts "$MOUNT_DIR/dev/pts"
-mount --bind /proc "$MOUNT_DIR/proc"
-mount --bind /sys "$MOUNT_DIR/sys"
-
-if [ "$IS_UEFI" = "true" ]; then
-    mount --bind /sys/firmware/efi/efivars "$MOUNT_DIR/sys/firmware/efi/efivars" 2>/dev/null || true
-    chroot "$MOUNT_DIR" grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=FloofOS --recheck
-else
-    chroot "$MOUNT_DIR" grub-install --target=i386-pc "$DISK"
+mkdir -p "$EFI_DIR"
+mount "$EFI_PART" "$EFI_DIR"
+grub-install --target=i386-pc --boot-directory="$PERSIST/boot" "$DISK"
+grub-install --target=x86_64-efi --efi-directory="$EFI_DIR" --boot-directory="$PERSIST/boot" --removable --no-nvram
+if [ "$IS_UEFI" = "true" ] && ! grub-install --target=x86_64-efi --efi-directory="$EFI_DIR" --boot-directory="$PERSIST/boot" --bootloader-id=FloofOS --recheck; then
+    echo "WARNING: the firmware refused a boot entry, select $DISK in its boot menu when it does not start FloofOS"
 fi
 
-chroot "$MOUNT_DIR" update-grub
-
-chroot "$MOUNT_DIR" update-initramfs -u -k all
-
-echo "[9/9] Cleaning up..."
-
-if [ "$IS_UEFI" = "true" ]; then
-    umount "$MOUNT_DIR/sys/firmware/efi/efivars" 2>/dev/null || true
-fi
-umount "$MOUNT_DIR/sys" 2>/dev/null || true
-umount "$MOUNT_DIR/proc" 2>/dev/null || true
-umount "$MOUNT_DIR/dev/pts" 2>/dev/null || true
-umount "$MOUNT_DIR/dev" 2>/dev/null || true
-
+echo "[8/8] Cleaning up..."
 sync
 
-if [ "$IS_UEFI" = "true" ]; then
-    umount "$MOUNT_DIR/boot/efi" 2>/dev/null || true
-fi
-umount "$MOUNT_DIR"
-
 echo ""
-echo "FloofOS installation on disk completed successfully"
+echo "FloofOS $VERSION installation on disk completed successfully"
 echo ""
 echo "Remove the installation media and reboot the system"
 echo "To reboot now, type 'system reboot'"
+echo "Later versions are added with 'system image add <url|file>'"

@@ -9,45 +9,86 @@ echo "FloofOS VPP auto-configuration started at $(date)"
 TEMPLATE="/etc/vpp/startup.conf.template"
 CONF="/etc/vpp/startup.conf"
 INTERFACE_MAP="/etc/vpp/interface-map.json"
+GRUB_DEFAULTS="/etc/default/grub"
+NIC_DIR="/run/floofos/nic"
+NIC_SPEED_DIR="/run/floofos/nic-speed"
+NIC_SLOT_FILE="/etc/vpp/nic-slots"
+INTERFACE_CONFIG_FILES="/etc/vpp/config/head.vpp /etc/vpp/config/vppcfg.vpp /etc/vpp/config/tail.vpp /etc/vpp/dataplane.yaml /etc/floofctl/routing.conf /etc/pathvector.yml /etc/bird/bird.conf /etc/bird/manual-floofos-ospf.conf /etc/bird/AS*.conf"
+SYS_CPU="/sys/devices/system/cpu"
+SYS_NODE="/sys/devices/system/node"
+BUFFER_BYTES=2496
+MAX_VPP_WORKERS=62
+ROUTE_BUDGET=2000000
+ACL_SESSION_BYTES=134
 
-TOTAL_RAM=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
-FREE_RAM=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo)
-LOGICAL_CORES=$(nproc)
-CPU_SOCKETS=$(lscpu | grep "Socket(s):" | awk '{print $2}')
-NUMA_NODES=$(lscpu | grep "NUMA node(s):" | awk '{print $3}')
-CORES_PER_SOCKET=$(lscpu | grep "Core(s) per socket:" | awk '{print $4}')
-THREADS_PER_CORE=$(lscpu | grep "Thread(s) per core:" | awk '{print $4}')
-[ -z "$CPU_SOCKETS" ] && CPU_SOCKETS=1
-[ -z "$NUMA_NODES" ] && NUMA_NODES=1
-[ -z "$CORES_PER_SOCKET" ] && CORES_PER_SOCKET=$((LOGICAL_CORES / CPU_SOCKETS))
-[ -z "$THREADS_PER_CORE" ] && THREADS_PER_CORE=1
+expand_list() {
+    local ITEM
+    for ITEM in ${1//,/ }; do
+        if [[ $ITEM == *-* ]]; then
+            seq "${ITEM%-*}" "${ITEM#*-}"
+        else
+            echo "$ITEM"
+        fi
+    done
+}
 
-PHYSICAL_CORES=$((LOGICAL_CORES / THREADS_PER_CORE))
-HT_ENABLED=0
-if [ $THREADS_PER_CORE -gt 1 ]; then
-    HT_ENABLED=1
-    CPU_CORES=$PHYSICAL_CORES
-    PHYSICAL_CORE_LIST=""
-    if [ -d /sys/devices/system/cpu/cpu0/topology ]; then
-        for cpu in /sys/devices/system/cpu/cpu[0-9]*/topology/thread_siblings_list; do
-            [ -f "$cpu" ] || continue
-            first_thread=$(cat "$cpu" | cut -d',' -f1 | cut -d'-' -f1)
-            if ! echo "$PHYSICAL_CORE_LIST" | grep -qw "$first_thread"; then
-                [ -n "$PHYSICAL_CORE_LIST" ] && PHYSICAL_CORE_LIST="$PHYSICAL_CORE_LIST "
-                PHYSICAL_CORE_LIST="${PHYSICAL_CORE_LIST}${first_thread}"
-            fi
-        done
-        PHYSICAL_CORE_LIST=$(echo "$PHYSICAL_CORE_LIST" | tr ' ' '\n' | sort -n | tr '\n' ' ')
-    fi
-    echo "HT enabled: $LOGICAL_CORES logical, $PHYSICAL_CORES physical cores"
-else
-    CPU_CORES=$LOGICAL_CORES
-    PHYSICAL_CORE_LIST=""
-fi
+compress_list() {
+    printf '%s\n' "$@" | grep -E '^[0-9]+$' | sort -n -u | awk '
+        NR == 1 { start = prev = $1; next }
+        $1 == prev + 1 { prev = $1; next }
+        { out = out sep (start == prev ? start : start "-" prev); sep = ","; start = prev = $1 }
+        END { if (NR) print out sep (start == prev ? start : start "-" prev) }
+    '
+}
 
-CPU_MODEL=$(lscpu | grep "Model name:" | cut -d':' -f2 | xargs)
-HAS_AVX512=$(grep -o 'avx512' /proc/cpuinfo | head -1)
-[ -n "$HAS_AVX512" ] && CPU_FEATURES="AVX-512" || CPU_FEATURES="AVX2"
+cpu_mask() {
+    awk -v list="$1" 'BEGIN {
+        n = split(list, parts, ",")
+        top = 0
+        for (i = 1; i <= n; i++) {
+            if (split(parts[i], range, "-") == 2) { lo = range[1] + 0; hi = range[2] + 0 }
+            else { lo = parts[i] + 0; hi = lo }
+            for (c = lo; c <= hi; c++) { set[c] = 1; if (c > top) top = c }
+        }
+        for (g = int(top / 32); g >= 0; g--) {
+            value = 0
+            for (b = 31; b >= 0; b--) value = value * 2 + ((g * 32 + b) in set)
+            printf "%08x%s", value, (g ? "," : "\n")
+        }
+    }'
+}
+
+min() {
+    if [ "$1" -lt "$2" ]; then echo "$1"; else echo "$2"; fi
+}
+
+round_up() {
+    echo $(( ($1 + $2 - 1) / $2 * $2 ))
+}
+
+pow2_floor() {
+    local P=1
+    while [ $((P * 2)) -le "$1" ]; do P=$((P * 2)); done
+    echo "$P"
+}
+
+current_driver() {
+    [ -L "$1/driver" ] && basename "$(readlink "$1/driver")"
+}
+
+nic_info() {
+    sed -n "s/^$2=//p" "$NIC_DIR/$1" 2>/dev/null | head -1
+}
+
+MEM_KB=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+TOTAL_RAM=$((MEM_KB / 1024))
+NOMINAL_RAM_GB=$((MEM_KB * 10 / 9 / 1048576))
+PAGE_KB=$(awk '/^Hugepagesize:/ {print $2}' /proc/meminfo)
+[ -n "$PAGE_KB" ] || PAGE_KB=2048
+PAGE_MB=$(( (PAGE_KB + 1023) / 1024 ))
+BUFFERS_PER_PAGE=$((PAGE_KB * 1024 / BUFFER_BYTES))
+
+CPU_MODEL=$(lscpu 2>/dev/null | sed -n 's/^Model name:[[:space:]]*//p' | head -1)
 
 IS_VM=0
 if grep -qE 'hypervisor|VMware|VirtualBox|QEMU|Xen' /proc/cpuinfo 2>/dev/null || \
@@ -55,81 +96,80 @@ if grep -qE 'hypervisor|VMware|VirtualBox|QEMU|Xen' /proc/cpuinfo 2>/dev/null ||
     IS_VM=1
 fi
 
-echo "Hardware: $CPU_MODEL"
-echo "Sockets: $CPU_SOCKETS, NUMA nodes: $NUMA_NODES, Cores: $CPU_CORES"
-echo "RAM: ${TOTAL_RAM}MB, Features: $CPU_FEATURES"
-echo "Environment: $([ $IS_VM -eq 1 ] && echo 'Virtual Machine' || echo 'Bare Metal')"
+IS_LIVE=0
+grep -qw 'boot=live' /proc/cmdline 2>/dev/null && IS_LIVE=1
 
-declare -A NUMA_CPUS_START
-declare -A NUMA_CPUS_END
-declare -A NUMA_CPUS_LIST
-declare -A NUMA_PHYSICAL_CORES
-declare -A NUMA_MEM_MB
-declare -A NUMA_NIC_COUNT
-declare -A NUMA_NIC_LIST
-declare -A NUMA_BANDWIDTH
+ONLINE_CPUS=$(echo $(expand_list "$(cat "$SYS_CPU/online" 2>/dev/null)"))
+[ -n "$ONLINE_CPUS" ] || ONLINE_CPUS=$(echo $(seq 0 $(( $(nproc) - 1 ))))
+BOOT_CPU=${ONLINE_CPUS%% *}
 
-for node in $(seq 0 $((NUMA_NODES-1))); do
-    NUMA_NIC_COUNT[$node]=0
-    NUMA_NIC_LIST[$node]=""
-    NUMA_BANDWIDTH[$node]=0
-    
-    if [ -f "/sys/devices/system/node/node${node}/cpulist" ]; then
-        cpulist=$(cat /sys/devices/system/node/node${node}/cpulist)
-        NUMA_CPUS_LIST[$node]="$cpulist"
-        
-        if echo "$cpulist" | grep -q ","; then
-            first_range=$(echo "$cpulist" | cut -d',' -f1)
-            NUMA_CPUS_START[$node]=$(echo "$first_range" | cut -d'-' -f1)
-            last_range=$(echo "$cpulist" | rev | cut -d',' -f1 | rev)
-            NUMA_CPUS_END[$node]=$(echo "$last_range" | cut -d'-' -f2)
-        elif echo "$cpulist" | grep -q "-"; then
-            NUMA_CPUS_START[$node]=$(echo "$cpulist" | cut -d'-' -f1)
-            NUMA_CPUS_END[$node]=$(echo "$cpulist" | cut -d'-' -f2)
+declare -A CPU_NODE NODE_MEM_MB
+ALL_NODES=""
+POOL_NODES=""
+for NODE_DIR in "$SYS_NODE"/node[0-9]*; do
+    [ -d "$NODE_DIR" ] || continue
+    NODE=${NODE_DIR##*/node}
+    ALL_NODES="$ALL_NODES $NODE"
+    NODE_MEM_MB[$NODE]=$(awk '/MemTotal:/ {print int($4 / 1024)}' "$NODE_DIR/meminfo" 2>/dev/null)
+    NODE_CPUS=$(cat "$NODE_DIR/cpulist" 2>/dev/null)
+    [ -n "$NODE_CPUS" ] || continue
+    for CPU in $(expand_list "$NODE_CPUS"); do
+        CPU_NODE[$CPU]=$NODE
+    done
+    [ "${NODE_MEM_MB[$NODE]:-0}" -gt 0 ] && POOL_NODES="$POOL_NODES $NODE"
+done
+ALL_NODES=$(echo $(printf '%s\n' $ALL_NODES | sort -n))
+POOL_NODES=$(echo $(printf '%s\n' $POOL_NODES | sort -n))
+if [ -z "$POOL_NODES" ]; then
+    ALL_NODES=0
+    POOL_NODES=0
+    NODE_MEM_MB[0]=$TOTAL_RAM
+fi
+
+NUMA_AWARE=1
+[ $IS_VM -eq 1 ] && NUMA_AWARE=0
+[ $(echo $POOL_NODES | wc -w) -le 1 ] && NUMA_AWARE=0
+
+ATOM_CPUS=" $(echo $(expand_list "$(cat /sys/devices/cpu_atom/cpus 2>/dev/null)")) "
+HYBRID=0
+[ -n "$(cat /sys/devices/cpu_core/cpus 2>/dev/null)" ] && [ -n "${ATOM_CPUS// /}" ] && HYBRID=1
+
+declare -A CORE_OF CORE_CPUS CORE_NODE CORE_ATOM
+CORES=""
+PCORE_COUNT=0
+for CPU in $ONLINE_CPUS; do
+    NODE=${CPU_NODE[$CPU]:-0}
+    [ $NUMA_AWARE -eq 1 ] || NODE=0
+    CPU_NODE[$CPU]=$NODE
+    SIBLINGS=$(cat "$SYS_CPU/cpu$CPU/topology/thread_siblings_list" 2>/dev/null)
+    CORE=$(expand_list "${SIBLINGS:-$CPU}" | sort -n | head -1)
+    CORE_OF[$CPU]=$CORE
+    if [ -z "${CORE_CPUS[$CORE]}" ]; then
+        CORES="$CORES $CORE"
+        CORE_CPUS[$CORE]=$CPU
+        CORE_NODE[$CORE]=$NODE
+        CORE_ATOM[$CORE]=0
+        if [ $HYBRID -eq 1 ] && [[ $ATOM_CPUS == *" $CPU "* ]]; then
+            CORE_ATOM[$CORE]=1
         else
-            NUMA_CPUS_START[$node]=$cpulist
-            NUMA_CPUS_END[$node]=$cpulist
+            PCORE_COUNT=$((PCORE_COUNT + 1))
         fi
     else
-        cores_per_node=$((CPU_CORES / NUMA_NODES))
-        NUMA_CPUS_START[$node]=$((node * cores_per_node))
-        NUMA_CPUS_END[$node]=$(( (node + 1) * cores_per_node - 1 ))
-        NUMA_CPUS_LIST[$node]="${NUMA_CPUS_START[$node]}-${NUMA_CPUS_END[$node]}"
+        CORE_CPUS[$CORE]="${CORE_CPUS[$CORE]} $CPU"
     fi
-    
-    if [ $HT_ENABLED -eq 1 ]; then
-        phys_cores=""
-        for cpu_id in $(seq ${NUMA_CPUS_START[$node]} ${NUMA_CPUS_END[$node]}); do
-            [ -f "/sys/devices/system/cpu/cpu${cpu_id}/topology/thread_siblings_list" ] || continue
-            first=$(cat /sys/devices/system/cpu/cpu${cpu_id}/topology/thread_siblings_list | cut -d',' -f1 | cut -d'-' -f1)
-            if [ "$first" = "$cpu_id" ]; then
-                [ -n "$phys_cores" ] && phys_cores="$phys_cores,"
-                phys_cores="${phys_cores}${cpu_id}"
-            fi
-        done
-        NUMA_PHYSICAL_CORES[$node]="$phys_cores"
-    else
-        NUMA_PHYSICAL_CORES[$node]="${NUMA_CPUS_START[$node]}-${NUMA_CPUS_END[$node]}"
-    fi
-    
-    if [ -f "/sys/devices/system/node/node${node}/meminfo" ]; then
-        NUMA_MEM_MB[$node]=$(awk '/MemTotal/ {print int($4/1024)}' /sys/devices/system/node/node${node}/meminfo)
-    else
-        NUMA_MEM_MB[$node]=$((TOTAL_RAM / NUMA_NODES))
-    fi
-    
-    echo "NUMA $node: CPUs ${NUMA_CPUS_LIST[$node]}, Memory ${NUMA_MEM_MB[$node]}MB"
 done
+BOOT_NODE=${CPU_NODE[$BOOT_CPU]}
+LOGICAL_COUNT=$(echo $ONLINE_CPUS | wc -w)
+CORE_COUNT=$(echo $CORES | wc -w)
 
-get_pci_address() {
-    local DEV_PATH="$1"
-    local RESOLVED=$(readlink -f "$DEV_PATH")
-    if echo "$RESOLVED" | grep -qE '/virtio[0-9]+$'; then
-        echo "$RESOLVED" | grep -oE '[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]' | tail -1
-    else
-        basename "$RESOLVED"
-    fi
-}
+echo "Hardware: ${CPU_MODEL:-unknown}"
+echo "CPU: $LOGICAL_COUNT logical, $CORE_COUNT physical cores ($PCORE_COUNT performance), NUMA nodes: $POOL_NODES$([ $HYBRID -eq 1 ] && echo ', hybrid')"
+echo "RAM: ${TOTAL_RAM}MB, hugepage size ${PAGE_KB}kB"
+echo "Environment: $([ $IS_VM -eq 1 ] && echo 'Virtual Machine' || echo 'Bare Metal')"
+echo "IOMMU: $(ls /sys/kernel/iommu_groups 2>/dev/null | grep -q . && echo active || echo 'not active')"
+for NODE in $ALL_NODES; do
+    echo "NUMA $NODE: CPUs $(cat "$SYS_NODE/node$NODE/cpulist" 2>/dev/null), Memory ${NODE_MEM_MB[$NODE]:-0}MB"
+done
 
 get_pci_slot() {
     local PCI="$1"
@@ -143,10 +183,6 @@ get_pci_function() {
     local PCI="$1"
     echo "$PCI" | cut -d'.' -f2
 }
-
-NIC_SPEED_DIR="/run/floofos/nic-speed"
-NIC_SLOT_FILE="/etc/vpp/nic-slots"
-INTERFACE_CONFIG_FILES="/etc/vpp/config/head.vpp /etc/vpp/config/vppcfg.vpp /etc/vpp/config/tail.vpp /etc/vpp/dataplane.yaml /etc/floofctl/routing.conf /etc/pathvector.yml /etc/bird/bird.conf /etc/bird/manual-floofos-ospf.conf /etc/bird/AS*.conf"
 
 load_nic_slots() {
     [ -f "$NIC_SLOT_FILE" ] || return 0
@@ -256,627 +292,435 @@ nic_speed_prefix() {
     fi
 }
 
-PCI_DEVICES=""
-for dev in /sys/class/net/*/device; do
-    [ -L "$dev" ] || continue
-    IFACE=$(basename $(dirname $dev))
-    [ "$IFACE" = "lo" ] && continue
-    PCI=$(get_pci_address "$dev")
-    [ -n "$PCI" ] && echo "$PCI" | grep -qE '^[0-9a-f]{4}:' && PCI_DEVICES="$PCI_DEVICES $PCI"
-done
-PCI_DEVICES="$PCI_DEVICES $(lspci -D | grep -E 'Ethernet|Network' | awk '{print $1}')"
-PCI_DEVICES=$(echo $PCI_DEVICES | tr ' ' '\n' | sort -u | tr '\n' ' ')
-NIC_COUNT=$(echo "$PCI_DEVICES" | wc -w)
+unsupported_driver() {
+    case "$1" in
+        tg3|bnx2x|sfc|sfc_siena|be2net|qlcnic|netxen_nic) return 0 ;;
+    esac
+    return 1
+}
 
-declare -A NIC_SPEEDS
-declare -A NIC_NUMA
-declare -A NIC_QUEUES
-declare -A NIC_CARD_ID
-declare -A NIC_PORT_IDX
-declare -A NIC_VPP_NAME
-declare -A NIC_LINUX_NAME
-declare -A SLOT_TO_CARD
-MAX_NIC_SPEED=0
+nic_driver() {
+    local DEV="/sys/bus/pci/devices/$1"
+    local DRIVER=$(nic_info "$1" driver)
+    [ -n "$DRIVER" ] || DRIVER=$(current_driver "$DEV")
+    case "$DRIVER" in
+        ""|vfio-pci|uio_pci_generic)
+            DRIVER=$(modprobe -R "$(cat "$DEV/modalias" 2>/dev/null)" 2>/dev/null | head -1)
+            ;;
+    esac
+    echo "${DRIVER//-/_}"
+}
+
+driver_queue_cap() {
+    case "$1" in
+        e1000|e1000e) echo 1 ;;
+        igc) echo 4 ;;
+        igb) echo 8 ;;
+        ixgbe|iavf) echo 16 ;;
+        i40e) echo 64 ;;
+    esac
+}
+
+descriptors_for_speed() {
+    if [ "$1" -ge 100000 ]; then
+        echo 4096
+    elif [ "$1" -ge 25000 ]; then
+        echo 2048
+    else
+        echo 1024
+    fi
+}
+
+clamp_descriptors() {
+    if [[ $2 =~ ^[0-9]+$ ]] && [ "$2" -gt 0 ] && [ "$2" -lt "$1" ]; then
+        pow2_floor "$2"
+    else
+        echo "$1"
+    fi
+}
+
+PCI_DEVICES=""
+for DEV in /sys/bus/pci/devices/*; do
+    case "$(cat "$DEV/class" 2>/dev/null)" in
+        0x0200*)
+            DRIVER=$(current_driver "$DEV")
+            if unsupported_driver "$DRIVER"; then
+                echo "NIC ${DEV##*/}: VPP has no driver for $DRIVER cards, left to Linux"
+                continue
+            fi
+            ;;
+        0x0280*)
+            case "$(current_driver "$DEV")" in
+                vfio-pci|uio_pci_generic) ;;
+                *) continue ;;
+            esac
+            ;;
+        *)
+            continue
+            ;;
+    esac
+    PCI_DEVICES="$PCI_DEVICES ${DEV##*/}"
+done
+NIC_COUNT=$(echo $PCI_DEVICES | wc -w)
+
+declare -A NIC_SPEEDS NIC_NUMA NIC_CARD_ID NIC_PORT_IDX NIC_VPP_NAME NIC_LINUX_NAME SLOT_TO_CARD
+declare -A NIC_DRIVER NIC_CAP NIC_TX_CAP NIC_RX_DESC NIC_TX_DESC NIC_QUEUES NIC_WORKER_LIST NODE_BANDWIDTH
 TOTAL_BANDWIDTH=0
 NEXT_CARD_ID=1
 load_nic_slots
 
 for PCI in $PCI_DEVICES; do
     SPEED=$(detect_nic_speed "$PCI")
-    SPEED_PREFIX=$(nic_speed_prefix "$SPEED")
-    
     NIC_SPEEDS[$PCI]=$SPEED
     TOTAL_BANDWIDTH=$((TOTAL_BANDWIDTH + SPEED))
-    [ $SPEED -gt $MAX_NIC_SPEED ] && MAX_NIC_SPEED=$SPEED
-    
-    numa_node=-1
-    if [ -f "/sys/bus/pci/devices/$PCI/numa_node" ]; then
-        numa_node=$(cat /sys/bus/pci/devices/$PCI/numa_node 2>/dev/null)
-    fi
-    [ "$numa_node" = "-1" ] && numa_node=0
-    [ $numa_node -ge $NUMA_NODES ] && numa_node=0
-    NIC_NUMA[$PCI]=$numa_node
-    
+
+    NODE=$(cat "/sys/bus/pci/devices/$PCI/numa_node" 2>/dev/null)
+    [[ $NODE =~ ^[0-9]+$ ]] && [ $NUMA_AWARE -eq 1 ] && [[ " $POOL_NODES " == *" $NODE "* ]] || NODE=0
+    NIC_NUMA[$PCI]=$NODE
+    NODE_BANDWIDTH[$NODE]=$(( ${NODE_BANDWIDTH[$NODE]:-0} + SPEED ))
+
     pci_slot=$(get_pci_slot "$PCI")
     pci_func=$(get_pci_function "$PCI")
-    
     if [ -z "${SLOT_TO_CARD[$pci_slot]}" ]; then
         SLOT_TO_CARD[$pci_slot]=$NEXT_CARD_ID
         NEXT_CARD_ID=$((NEXT_CARD_ID + 1))
     fi
     NIC_CARD_ID[$PCI]=${SLOT_TO_CARD[$pci_slot]}
-    
     NIC_PORT_IDX[$PCI]=$pci_func
-    
-    NIC_VPP_NAME[$PCI]="${SPEED_PREFIX}-${NIC_CARD_ID[$PCI]}-${pci_func}"
+    NIC_VPP_NAME[$PCI]="$(nic_speed_prefix "$SPEED")-${NIC_CARD_ID[$PCI]}-${pci_func}"
     NIC_LINUX_NAME[$PCI]="${NIC_VPP_NAME[$PCI]}"
-    
-    NUMA_NIC_COUNT[$numa_node]=$((${NUMA_NIC_COUNT[$numa_node]} + 1))
-    NUMA_NIC_LIST[$numa_node]="${NUMA_NIC_LIST[$numa_node]} $PCI"
-    NUMA_BANDWIDTH[$numa_node]=$((${NUMA_BANDWIDTH[$numa_node]} + SPEED))
-    
-    if [ $SPEED -ge 100000 ]; then
-        NIC_QUEUES[$PCI]=16
-    elif [ $SPEED -ge 40000 ]; then
-        NIC_QUEUES[$PCI]=8
-    elif [ $SPEED -ge 10000 ]; then
-        NIC_QUEUES[$PCI]=4
-    elif [ $SPEED -ge 2500 ]; then
-        NIC_QUEUES[$PCI]=2
-    else
-        NIC_QUEUES[$PCI]=1
-    fi
-    
-    echo "NIC $PCI: ${NIC_VPP_NAME[$PCI]} (${SPEED}Mbps, NUMA $numa_node)"
+
+    DRIVER=$(nic_driver "$PCI")
+    NIC_DRIVER[$PCI]=${DRIVER:-unknown}
+    MAX_QUEUES=$(nic_info "$PCI" max_queues)
+    TABLE_QUEUES=$(driver_queue_cap "$DRIVER")
+    CAP=${MAX_QUEUES:-${TABLE_QUEUES:-1}}
+    [ -n "$TABLE_QUEUES" ] && [ "$TABLE_QUEUES" -lt "$CAP" ] && CAP=$TABLE_QUEUES
+    [ "$CAP" -gt 64 ] && CAP=64
+    [ "$CAP" -lt 1 ] && CAP=1
+    [ $IS_VM -eq 0 ] && [ "$SPEED" -lt 2500 ] && CAP=1
+    NIC_CAP[$PCI]=$CAP
+    NIC_TX_CAP[$PCI]=${MAX_QUEUES:-$CAP}
+
+    DESCRIPTORS=$(descriptors_for_speed "$SPEED")
+    NIC_RX_DESC[$PCI]=$(clamp_descriptors "$DESCRIPTORS" "$(nic_info "$PCI" max_rx_desc)")
+    NIC_TX_DESC[$PCI]=$(clamp_descriptors "$DESCRIPTORS" "$(nic_info "$PCI" max_tx_desc)")
+
+    echo "NIC $PCI: ${NIC_VPP_NAME[$PCI]} (${SPEED}Mbps, NUMA $NODE, driver ${NIC_DRIVER[$PCI]}, up to $CAP RX queues)"
 done
 
 save_nic_slots
 reconcile_interface_config
 
 echo "Total bandwidth: ${TOTAL_BANDWIDTH}Mbps across $NIC_COUNT NICs"
-for node in $(seq 0 $((NUMA_NODES-1))); do
-    echo "NUMA $node: ${NUMA_NIC_COUNT[$node]} NICs, ${NUMA_BANDWIDTH[$node]}Mbps"
-done
 
-# Deployment profile: combined RAM + CPU scoring (bottleneck determines profile)
-if [ $TOTAL_RAM -lt 2048 ]; then
-    ram_tier=0
-elif [ $TOTAL_RAM -lt 8192 ]; then
-    ram_tier=1
-elif [ $TOTAL_RAM -lt 16384 ]; then
-    ram_tier=2
-elif [ $TOTAL_RAM -lt 32768 ]; then
-    ram_tier=3
-elif [ $TOTAL_RAM -lt 131072 ]; then
-    ram_tier=4
-else
-    ram_tier=5
-fi
-
-if [ $PHYSICAL_CORES -le 2 ]; then
-    cpu_tier=0
-elif [ $PHYSICAL_CORES -le 4 ]; then
-    cpu_tier=1
-elif [ $PHYSICAL_CORES -le 8 ]; then
-    cpu_tier=2
-elif [ $PHYSICAL_CORES -le 16 ]; then
-    cpu_tier=3
-elif [ $PHYSICAL_CORES -le 32 ]; then
-    cpu_tier=4
-else
-    cpu_tier=5
-fi
-
-combined_tier=$ram_tier
-[ $cpu_tier -lt $combined_tier ] && combined_tier=$cpu_tier
-
-# NIC speed can upgrade profile if hardware supports it
-if [ $MAX_NIC_SPEED -ge 100000 ]; then
-    min_hw=$ram_tier
-    [ $cpu_tier -lt $min_hw ] && min_hw=$cpu_tier
-    [ $combined_tier -lt 4 ] && [ $min_hw -ge 3 ] && combined_tier=4
-    [ $ram_tier -ge 4 ] && [ $cpu_tier -ge 4 ] && combined_tier=5
-fi
-
-case $combined_tier in
-    0) DEPLOYMENT_PROFILE="micro";   PROFILE_DESC="Embedded/IoT" ;;
-    1) DEPLOYMENT_PROFILE="minimal"; PROFILE_DESC="Lab/Development" ;;
-    2) DEPLOYMENT_PROFILE="small";   PROFILE_DESC="Small Production" ;;
-    3) DEPLOYMENT_PROFILE="medium";  PROFILE_DESC="Medium Production" ;;
-    4) DEPLOYMENT_PROFILE="large";   PROFILE_DESC="Large Production" ;;
-    5) DEPLOYMENT_PROFILE="extreme"; PROFILE_DESC="Extreme Performance" ;;
-esac
-
-echo "Deployment Profile: $DEPLOYMENT_PROFILE ($PROFILE_DESC) [RAM tier=$ram_tier CPU tier=$cpu_tier]"
-
-# BIRD/OS memory reservation (excluded from hugepages allocation)
-if [ $TOTAL_RAM -lt 4096 ]; then
-    BIRD_OS_RESERVE_MB=512
-elif [ $TOTAL_RAM -lt 16384 ]; then
-    BIRD_OS_RESERVE_MB=1024
-elif [ $TOTAL_RAM -lt 32768 ]; then
-    BIRD_OS_RESERVE_MB=2048
-elif [ $TOTAL_RAM -lt 65536 ]; then
-    BIRD_OS_RESERVE_MB=4096
-elif [ $TOTAL_RAM -lt 131072 ]; then
-    BIRD_OS_RESERVE_MB=8192
-else
-    BIRD_OS_RESERVE_MB=16384
-fi
-echo "BIRD/OS memory reserve: ${BIRD_OS_RESERVE_MB}MB"
-
-declare -A SOCKET_MEM
-
-for node in $(seq 0 $((NUMA_NODES-1))); do
-    node_bandwidth=${NUMA_BANDWIDTH[$node]}
-    node_nic_count=${NUMA_NIC_COUNT[$node]}
-    
-    case "$DEPLOYMENT_PROFILE" in
-        micro)   base_mem=256; per_nic_mem=64; per_gbps_mem=1 ;;
-        minimal) base_mem=512; per_nic_mem=128; per_gbps_mem=2 ;;
-        small)   base_mem=1024; per_nic_mem=256; per_gbps_mem=4 ;;
-        medium)  base_mem=2048; per_nic_mem=512; per_gbps_mem=8 ;;
-        large)   base_mem=4096; per_nic_mem=1024; per_gbps_mem=16 ;;
-        extreme) base_mem=8192; per_nic_mem=2048; per_gbps_mem=32 ;;
-    esac
-    
-    bandwidth_gb=$((node_bandwidth / 1000))
-    calculated_mem=$((base_mem + (node_nic_count * per_nic_mem) + (bandwidth_gb * per_gbps_mem)))
-    
-    power=1
-    while [ $power -lt $calculated_mem ]; do
-        power=$((power * 2))
-    done
-    calculated_mem=$power
-    
-    [ $calculated_mem -lt 512 ] && calculated_mem=512
-    
-    max_node_mem=$(( ${NUMA_MEM_MB[$node]} * 60 / 100 ))
-    [ $calculated_mem -gt $max_node_mem ] && calculated_mem=$max_node_mem
-    
-    SOCKET_MEM[$node]=$calculated_mem
-    echo "NUMA $node socket-mem: ${calculated_mem}MB"
-done
-
-SOCKET_MEM_STR=""
-for node in $(seq 0 $((NUMA_NODES-1))); do
-    [ -n "$SOCKET_MEM_STR" ] && SOCKET_MEM_STR="${SOCKET_MEM_STR},"
-    SOCKET_MEM_STR="${SOCKET_MEM_STR}${SOCKET_MEM[$node]}"
-done
-
-total_queues=0
-for PCI in $PCI_DEVICES; do
-    total_queues=$((total_queues + ${NIC_QUEUES[$PCI]}))
-done
-
-bandwidth_gbps=$((TOTAL_BANDWIDTH / 1000))
-base_buffers=$((total_queues * 2048))
-bandwidth_buffers=$((bandwidth_gbps * 1024))
-
-if [ $MAX_NIC_SPEED -ge 100000 ]; then
-    burst_factor=4
-elif [ $MAX_NIC_SPEED -ge 40000 ]; then
-    burst_factor=2
-else
-    burst_factor=1
-fi
-bandwidth_buffers=$((bandwidth_buffers * burst_factor))
-
-if [ $base_buffers -gt $bandwidth_buffers ]; then
-    BUFFERS_PER_NUMA=$base_buffers
-else
-    BUFFERS_PER_NUMA=$bandwidth_buffers
-fi
-
-case "$DEPLOYMENT_PROFILE" in
-    micro)   min_buffers=8192 ;;
-    minimal) min_buffers=16384 ;;
-    small)   min_buffers=32768 ;;
-    medium)  min_buffers=65536 ;;
-    large)   min_buffers=131072 ;;
-    extreme) min_buffers=262144 ;;
-esac
-
-[ $BUFFERS_PER_NUMA -lt $min_buffers ] && BUFFERS_PER_NUMA=$min_buffers
-
-power=1
-while [ $power -lt $BUFFERS_PER_NUMA ]; do
-    power=$((power * 2))
-done
-BUFFERS_PER_NUMA=$power
-
-max_buffers=2097152
-[ $BUFFERS_PER_NUMA -gt $max_buffers ] && BUFFERS_PER_NUMA=$max_buffers
-
-echo "Buffers: $BUFFERS_PER_NUMA per-numa"
-
-case "$DEPLOYMENT_PROFILE" in
-    micro)   base_heap=256 ;;
-    minimal) base_heap=512 ;;
-    small)   base_heap=1024 ;;
-    medium)  base_heap=2048 ;;
-    large)   base_heap=4096 ;;
-    extreme) base_heap=8192 ;;
-esac
-
-if [ $MAX_NIC_SPEED -ge 100000 ]; then
-    feature_heap=4096
-elif [ $MAX_NIC_SPEED -ge 40000 ]; then
-    feature_heap=2048
-elif [ $MAX_NIC_SPEED -ge 10000 ]; then
-    feature_heap=1024
-else
-    feature_heap=512
-fi
-
-HEAP_SIZE_MB=$((base_heap + feature_heap))
-
-power=1
-while [ $power -lt $HEAP_SIZE_MB ]; do
-    power=$((power * 2))
-done
-HEAP_SIZE_MB=$power
-
-max_heap=65536
-[ $HEAP_SIZE_MB -gt $max_heap ] && HEAP_SIZE_MB=$max_heap
-
-echo "Heap: ${HEAP_SIZE_MB}MB"
-
-# Core reservation: core 0 = OS+BIRD, core 1 = VPP main, core 2+ = workers
-if [ $PHYSICAL_CORES -le 2 ]; then
-    MAIN_CORE=0
-    WORKER_CORES=1
-elif [ $PHYSICAL_CORES -le 3 ]; then
-    MAIN_CORE=1
-    WORKER_CORES=1
-else
-    MAIN_CORE=1
-    if [ $NUMA_NODES -gt 1 ] && [ $IS_VM -eq 0 ]; then
-        # Dual+ socket: core 0=OS, core 1=VPP main on NUMA0, 1 core per extra NUMA for OS
-        WORKER_CORES=$((PHYSICAL_CORES - 2 - (NUMA_NODES - 1)))
-    else
-        # Single socket: core 0=OS, core 1=VPP main
-        WORKER_CORES=$((PHYSICAL_CORES - 2))
+NIC_NODES=$(echo $(printf '%s\n' "${!NODE_BANDWIDTH[@]}" | sort -n))
+MAIN_NODE=$BOOT_NODE
+BEST_BANDWIDTH=0
+for NODE in $NIC_NODES; do
+    if [ "${NODE_BANDWIDTH[$NODE]}" -gt $BEST_BANDWIDTH ]; then
+        BEST_BANDWIDTH=${NODE_BANDWIDTH[$NODE]}
+        MAIN_NODE=$NODE
     fi
-fi
+done
 
-[ $WORKER_CORES -lt 1 ] && WORKER_CORES=1
+declare -A HOUSEKEEPING NODE_CANDIDATES NODE_WORKERS NODE_WORKER_INDEXES NODE_NEXT
 
-MAX_VPP_WORKERS=62
-if [ $WORKER_CORES -gt $MAX_VPP_WORKERS ]; then
-    echo "Note: Limiting workers from $WORKER_CORES to $MAX_VPP_WORKERS"
-    WORKER_CORES=$MAX_VPP_WORKERS
-fi
-
-echo "CPU: $PHYSICAL_CORES physical cores, $NUMA_NODES NUMA, main=$MAIN_CORE, workers=$WORKER_CORES"
-
-declare -A WORKERS_PER_NUMA
-declare -A NUMA_WORKER_START
-declare -A NUMA_AVAILABLE_WORKERS
-
-if [ $NUMA_NODES -gt 1 ] && [ $IS_VM -eq 0 ]; then
-    total_bw=0
-    for node in $(seq 0 $((NUMA_NODES-1))); do
-        total_bw=$((total_bw + ${NUMA_BANDWIDTH[$node]}))
-    done
-    
-    remaining_workers=$WORKER_CORES
-    
-    if [ $total_bw -eq 0 ]; then
-        for node in $(seq 0 $((NUMA_NODES-1))); do
-            WORKERS_PER_NUMA[$node]=$((WORKER_CORES / NUMA_NODES))
-        done
-        WORKERS_PER_NUMA[0]=$((WORKERS_PER_NUMA[0] + WORKER_CORES % NUMA_NODES))
-    else
-        for node in $(seq 0 $((NUMA_NODES-1))); do
-            node_bw=${NUMA_BANDWIDTH[$node]}
-            if [ $node_bw -gt 0 ]; then
-                node_workers=$(( (WORKER_CORES * node_bw) / total_bw ))
-                [ $node_workers -lt 1 ] && node_workers=1
-            else
-                node_workers=0
-            fi
-            WORKERS_PER_NUMA[$node]=$node_workers
-            remaining_workers=$((remaining_workers - node_workers))
-        done
-        
-        for node in $(seq 0 $((NUMA_NODES-1))); do
-            if [ $remaining_workers -gt 0 ] && [ ${NUMA_BANDWIDTH[$node]} -gt 0 ]; then
-                WORKERS_PER_NUMA[$node]=$((WORKERS_PER_NUMA[$node] + remaining_workers))
-                remaining_workers=0
-                break
-            fi
-        done
-    fi
-    
-    for node in $(seq 0 $((NUMA_NODES-1))); do
-        echo "NUMA $node: ${WORKERS_PER_NUMA[$node]} workers allocated"
-    done
-    
-    WORKER_LIST=""
-    current_worker_id=0
-    
-    if [ $HT_ENABLED -eq 1 ]; then
-        for node in $(seq 0 $((NUMA_NODES-1))); do
-            NUMA_WORKER_START[$node]=$current_worker_id
-            node_workers=${WORKERS_PER_NUMA[$node]}
-            [ $node_workers -eq 0 ] && continue
-            
-            phys_cores="${NUMA_PHYSICAL_CORES[$node]}"
-            core_array=($(echo "$phys_cores" | tr ',' ' '))
-
-            if [ $node -eq 0 ]; then
-                skip_count=2
-            else
-                skip_count=1
-            fi
-            added=0
-            for core in "${core_array[@]}"; do
-                if [ $skip_count -gt 0 ]; then
-                    skip_count=$((skip_count - 1))
-                    continue
-                fi
-                [ $added -ge $node_workers ] && break
-                [ -n "$WORKER_LIST" ] && WORKER_LIST="${WORKER_LIST},"
-                WORKER_LIST="${WORKER_LIST}${core}"
-                added=$((added + 1))
-                current_worker_id=$((current_worker_id + 1))
-            done
-            NUMA_AVAILABLE_WORKERS[$node]=$added
-        done
-    else
-        for node in $(seq 0 $((NUMA_NODES-1))); do
-            NUMA_WORKER_START[$node]=$current_worker_id
-            node_workers=${WORKERS_PER_NUMA[$node]}
-            [ $node_workers -eq 0 ] && continue
-            
-            node_start=${NUMA_CPUS_START[$node]}
-            node_end=${NUMA_CPUS_END[$node]}
-            
-            if [ $node -eq 0 ]; then
-                worker_start=$((node_start + 2))
-            else
-                worker_start=$((node_start + 1))
-            fi
-
-            worker_end=$((worker_start + node_workers - 1))
-            [ $worker_end -gt $node_end ] && worker_end=$node_end
-
-            actual_workers=$((worker_end - worker_start + 1))
-            [ $actual_workers -lt 0 ] && actual_workers=0
-            
-            if [ $worker_start -le $worker_end ]; then
-                [ -n "$WORKER_LIST" ] && WORKER_LIST="${WORKER_LIST},"
-                if [ $worker_start -eq $worker_end ]; then
-                    WORKER_LIST="${WORKER_LIST}${worker_start}"
-                else
-                    WORKER_LIST="${WORKER_LIST}${worker_start}-${worker_end}"
-                fi
-                current_worker_id=$((current_worker_id + actual_workers))
-            fi
-            NUMA_AVAILABLE_WORKERS[$node]=$actual_workers
-        done
-    fi
-    echo "Workers: $WORKER_LIST"
-else
-    NUMA_WORKER_START[0]=0
-    
-    if [ $HT_ENABLED -eq 1 ]; then
-        phys_cores="${NUMA_PHYSICAL_CORES[0]}"
-        core_array=($(echo "$phys_cores" | tr ',' ' '))
-
-        WORKER_LIST=""
-        added=0
-        for core in "${core_array[@]}"; do
-            [ "$core" = "0" ] && continue
-            [ "$core" = "$MAIN_CORE" ] && continue
-            [ $added -ge $WORKER_CORES ] && break
-            [ -n "$WORKER_LIST" ] && WORKER_LIST="${WORKER_LIST},"
-            WORKER_LIST="${WORKER_LIST}${core}"
-            added=$((added + 1))
-        done
-        NUMA_AVAILABLE_WORKERS[0]=$added
-    else
-        worker_start=$((MAIN_CORE + 1))
-        worker_end=$((worker_start + WORKER_CORES - 1))
-        
-        if [ $worker_start -eq $worker_end ]; then
-            WORKER_LIST="$worker_start"
-        else
-            WORKER_LIST="${worker_start}-${worker_end}"
+first_free_pcore() {
+    local CORE
+    for CORE in $CORES; do
+        if [ "${CORE_NODE[$CORE]}" = "$1" ] && [ "${CORE_ATOM[$CORE]}" -eq 0 ] && [ -z "${HOUSEKEEPING[$CORE]}" ]; then
+            echo "$CORE"
+            return
         fi
-        NUMA_AVAILABLE_WORKERS[0]=$WORKER_CORES
-    fi
-    WORKERS_PER_NUMA[0]=$WORKER_CORES
-    echo "Workers: $WORKER_LIST"
-fi
-
-get_ideal_workers() {
-    local speed=$1
-    case $speed in
-        400000) echo 16 ;;
-        200000) echo 12 ;;
-        100000) echo 8 ;;
-        50000)  echo 6 ;;
-        40000)  echo 4 ;;
-        25000)  echo 2 ;;
-        10000)  echo 1 ;;
-        2500)   echo 1 ;;
-        *)      echo 0 ;;
-    esac
+    done
 }
 
-declare -A NUMA_NEXT_WORKER
-declare -A NUMA_1G_WORKER
-for node in $(seq 0 $((NUMA_NODES-1))); do
-    NUMA_NEXT_WORKER[$node]=${NUMA_WORKER_START[$node]}
-    NUMA_1G_WORKER[$node]=-1
+HOUSEKEEPING[${CORE_OF[$BOOT_CPU]}]=1
+for CORE in $CORES; do
+    [ "${CORE_ATOM[$CORE]}" -eq 1 ] && HOUSEKEEPING[$CORE]=1
+done
+if [ $PCORE_COUNT -ge 16 ]; then
+    CORE=$(first_free_pcore "$BOOT_NODE")
+    [ -n "$CORE" ] && HOUSEKEEPING[$CORE]=1
+fi
+for NODE in $NIC_NODES; do
+    [ "$NODE" = "$BOOT_NODE" ] && continue
+    CORE=$(first_free_pcore "$NODE")
+    [ -n "$CORE" ] && HOUSEKEEPING[$CORE]=1
 done
 
-declare -A NIC_WORKER_LIST
+CANDIDATE_COUNT=0
+for CORE in $CORES; do
+    [ -z "${HOUSEKEEPING[$CORE]}" ] || continue
+    NODE=${CORE_NODE[$CORE]}
+    [[ " $NIC_NODES " == *" $NODE "* ]] || continue
+    NODE_CANDIDATES[$NODE]="${NODE_CANDIDATES[$NODE]} $CORE"
+    CANDIDATE_COUNT=$((CANDIDATE_COUNT + 1))
+done
 
-for PCI in $PCI_DEVICES; do
-    nic_speed=${NIC_SPEEDS[$PCI]}
-    nic_numa=${NIC_NUMA[$PCI]}
-    
-    ideal_workers=$(get_ideal_workers $nic_speed)
-    available=${NUMA_AVAILABLE_WORKERS[$nic_numa]}
-    next_worker=${NUMA_NEXT_WORKER[$nic_numa]}
-    numa_start=${NUMA_WORKER_START[$nic_numa]}
-    numa_end=$((numa_start + available - 1))
-    
-    if [ $nic_speed -le 1000 ]; then
-        if [ ${NUMA_1G_WORKER[$nic_numa]} -eq -1 ]; then
-            if [ $next_worker -le $numa_end ]; then
-                NUMA_1G_WORKER[$nic_numa]=$next_worker
-                NUMA_NEXT_WORKER[$nic_numa]=$((next_worker + 1))
-            fi
+MAIN_CPU=$BOOT_CPU
+MAIN_CORE=${CORE_OF[$BOOT_CPU]}
+MAIN_DEDICATED=0
+if [ "$MAIN_NODE" != "$BOOT_NODE" ]; then
+    for CORE in $CORES; do
+        if [ -n "${HOUSEKEEPING[$CORE]}" ] && [ "${CORE_NODE[$CORE]}" = "$MAIN_NODE" ]; then
+            MAIN_CORE=$CORE
+            MAIN_CPU=${CORE_CPUS[$CORE]%% *}
+            break
         fi
-        NIC_WORKER_LIST[$PCI]="${NUMA_1G_WORKER[$nic_numa]}"
-    else
-        remaining=$((numa_end - next_worker + 1))
-        [ $remaining -lt 0 ] && remaining=0
-        
-        if [ $ideal_workers -gt $remaining ]; then
-            actual_workers=$remaining
-            echo "WARNING: ${NIC_VPP_NAME[$PCI]} assigned $actual_workers workers (ideal: $ideal_workers)"
-        else
-            actual_workers=$ideal_workers
-        fi
-        
-        if [ $actual_workers -gt 0 ]; then
-            worker_end=$((next_worker + actual_workers - 1))
-            if [ $next_worker -eq $worker_end ]; then
-                NIC_WORKER_LIST[$PCI]="$next_worker"
-            else
-                NIC_WORKER_LIST[$PCI]="${next_worker}-${worker_end}"
-            fi
-            NUMA_NEXT_WORKER[$nic_numa]=$((worker_end + 1))
-        else
-            NIC_WORKER_LIST[$PCI]=""
-        fi
-    fi
-    
-    workers_str=${NIC_WORKER_LIST[$PCI]}
-    [ -z "$workers_str" ] && workers_str="none"
-    echo "Interface ${NIC_VPP_NAME[$PCI]}: workers $workers_str"
-done
-
-case "$DEPLOYMENT_PROFILE" in
-    micro)   base_statseg=64 ;;
-    minimal) base_statseg=128 ;;
-    small)   base_statseg=256 ;;
-    medium)  base_statseg=512 ;;
-    large)   base_statseg=1024 ;;
-    extreme) base_statseg=2048 ;;
-esac
-
-worker_statseg=$((WORKER_CORES * 8))
-nic_statseg=$((NIC_COUNT * 16))
-
-STATSEG_SIZE=$((base_statseg + worker_statseg + nic_statseg))
-
-power=1
-while [ $power -lt $STATSEG_SIZE ]; do
-    power=$((power * 2))
-done
-STATSEG_SIZE=$power
-
-[ $STATSEG_SIZE -lt 64 ] && STATSEG_SIZE=64
-
-max_statseg=4096
-[ $STATSEG_SIZE -gt $max_statseg ] && STATSEG_SIZE=$max_statseg
-
-BUFFER_SIZE_BYTES=2176
-BUFFER_MEM_MB=$(( (BUFFERS_PER_NUMA * BUFFER_SIZE_BYTES * NUMA_NODES) / (1024 * 1024) ))
-
-total_socket_mem=0
-for node in $(seq 0 $((NUMA_NODES-1))); do
-    total_socket_mem=$((total_socket_mem + ${SOCKET_MEM[$node]}))
-done
-
-API_MEM=256
-OVERHEAD_PERCENT=25
-BASE_MEM=$((HEAP_SIZE_MB + BUFFER_MEM_MB + STATSEG_SIZE + API_MEM + total_socket_mem))
-OVERHEAD_MB=$(( (BASE_MEM * OVERHEAD_PERCENT) / 100 ))
-TOTAL_HUGE_MEM_MB=$((BASE_MEM + OVERHEAD_MB))
-
-NR_HUGEPAGES=$((TOTAL_HUGE_MEM_MB / 2))
-
-case "$DEPLOYMENT_PROFILE" in
-    micro)   min_hugepages=256 ;;
-    minimal) min_hugepages=512 ;;
-    small)   min_hugepages=1024 ;;
-    medium)  min_hugepages=2048 ;;
-    large)   min_hugepages=4096 ;;
-    extreme) min_hugepages=8192 ;;
-esac
-
-[ $NR_HUGEPAGES -lt $min_hugepages ] && NR_HUGEPAGES=$min_hugepages
-
-AVAILABLE_FOR_VPP=$((FREE_RAM - BIRD_OS_RESERVE_MB))
-[ $AVAILABLE_FOR_VPP -lt 512 ] && AVAILABLE_FOR_VPP=512
-MAX_HUGEPAGES=$(( (AVAILABLE_FOR_VPP * 70 / 100) / 2 ))
-[ $NR_HUGEPAGES -gt $MAX_HUGEPAGES ] && NR_HUGEPAGES=$MAX_HUGEPAGES
-
-power=1
-while [ $power -lt $NR_HUGEPAGES ]; do
-    power=$((power * 2))
-done
-NR_HUGEPAGES=$power
-
-# Validate socket-mem fits within hugepages
-TOTAL_HUGEPAGE_MB=$((NR_HUGEPAGES * 2))
-total_socket_req=0
-for node in $(seq 0 $((NUMA_NODES-1))); do
-    total_socket_req=$((total_socket_req + ${SOCKET_MEM[$node]}))
-done
-if [ $total_socket_req -gt $TOTAL_HUGEPAGE_MB ]; then
-    echo "WARNING: socket-mem (${total_socket_req}MB) > hugepages (${TOTAL_HUGEPAGE_MB}MB), reducing"
-    for node in $(seq 0 $((NUMA_NODES-1))); do
-        max_per_node=$((TOTAL_HUGEPAGE_MB / NUMA_NODES))
-        [ ${SOCKET_MEM[$node]} -gt $max_per_node ] && SOCKET_MEM[$node]=$max_per_node
-    done
-    SOCKET_MEM_STR=""
-    for node in $(seq 0 $((NUMA_NODES-1))); do
-        [ -n "$SOCKET_MEM_STR" ] && SOCKET_MEM_STR="${SOCKET_MEM_STR},"
-        SOCKET_MEM_STR="${SOCKET_MEM_STR}${SOCKET_MEM[$node]}"
     done
 fi
+read -ra CANDIDATES <<< "${NODE_CANDIDATES[$MAIN_NODE]}"
+if [ $CANDIDATE_COUNT -gt 6 ] && [ ${#CANDIDATES[@]} -gt 0 ]; then
+    MAIN_CORE=${CANDIDATES[0]}
+    MAIN_CPU=${CORE_CPUS[$MAIN_CORE]%% *}
+    MAIN_DEDICATED=1
+    NODE_CANDIDATES[$MAIN_NODE]="${CANDIDATES[*]:1}"
+fi
 
-VM_MAX_MAP_COUNT=$((NR_HUGEPAGES * 3 + 2048))
-[ $VM_MAX_MAP_COUNT -lt 65536 ] && VM_MAX_MAP_COUNT=65536
+TOTAL_WORKERS=0
+for NODE in $NIC_NODES; do
+    read -ra CANDIDATES <<< "${NODE_CANDIDATES[$NODE]}"
+    AVAILABLE=${#CANDIDATES[@]}
+    NEED=0
+    FAST=$IS_VM
+    for PCI in $PCI_DEVICES; do
+        [ "${NIC_NUMA[$PCI]}" = "$NODE" ] || continue
+        NEED=$((NEED + $(min "${NIC_CAP[$PCI]}" "$AVAILABLE")))
+        [ "${NIC_SPEEDS[$PCI]}" -ge 10000 ] && FAST=1
+    done
+    [ $FAST -eq 1 ] || NEED=$(min "$NEED" $(( (${NODE_BANDWIDTH[$NODE]} + 1999) / 2000 )))
+    NODE_WORKERS[$NODE]=$(min "$NEED" "$AVAILABLE")
+    TOTAL_WORKERS=$((TOTAL_WORKERS + ${NODE_WORKERS[$NODE]}))
+done
+while [ $TOTAL_WORKERS -gt $MAX_VPP_WORKERS ]; do
+    LARGEST=""
+    for NODE in $NIC_NODES; do
+        if [ -z "$LARGEST" ] || [ "${NODE_WORKERS[$NODE]}" -gt "${NODE_WORKERS[$LARGEST]}" ]; then
+            LARGEST=$NODE
+        fi
+    done
+    NODE_WORKERS[$LARGEST]=$(( ${NODE_WORKERS[$LARGEST]} - 1 ))
+    TOTAL_WORKERS=$((TOTAL_WORKERS - 1))
+done
 
-KERNEL_SHMMAX=$((NR_HUGEPAGES * 2 * 1024 * 1024))
+WORKER_CORES=""
+for NODE in $NIC_NODES; do
+    read -ra CANDIDATES <<< "${NODE_CANDIDATES[$NODE]}"
+    COUNT=${NODE_WORKERS[$NODE]}
+    WORKER_CORES="$WORKER_CORES ${CANDIDATES[*]:0:COUNT}"
+done
+WORKER_CPUS=()
+for CORE in $WORKER_CORES; do
+    WORKER_CPUS+=("${CORE_CPUS[$CORE]%% *}")
+done
+read -ra WORKER_CPUS <<< "$(echo $(printf '%s\n' "${WORKER_CPUS[@]}" | sort -n))"
+for INDEX in "${!WORKER_CPUS[@]}"; do
+    NODE=${CPU_NODE[${WORKER_CPUS[$INDEX]}]}
+    NODE_WORKER_INDEXES[$NODE]="${NODE_WORKER_INDEXES[$NODE]} $INDEX"
+done
+THREADS=$(( ${#WORKER_CPUS[@]} + 1 ))
+WORKER_LIST=$(compress_list "${WORKER_CPUS[@]}")
 
-case "$DEPLOYMENT_PROFILE" in
-    micro|minimal) NETLINK_MEM=67108864 ;;
-    small)         NETLINK_MEM=134217728 ;;
-    medium)        NETLINK_MEM=268435456 ;;
-    large)         NETLINK_MEM=536870912 ;;
-    extreme)       NETLINK_MEM=1073741824 ;;
-esac
+for PCI in $PCI_DEVICES; do
+    NODE=${NIC_NUMA[$PCI]}
+    read -ra LOCAL <<< "${NODE_WORKER_INDEXES[$NODE]}"
+    [ ${#LOCAL[@]} -gt 0 ] || LOCAL=("${!WORKER_CPUS[@]}")
+    COUNT=${#LOCAL[@]}
+    if [ $COUNT -eq 0 ]; then
+        NIC_QUEUES[$PCI]=1
+        NIC_WORKER_LIST[$PCI]=""
+        continue
+    fi
+    QUEUES=$(min "${NIC_CAP[$PCI]}" "$COUNT")
+    NEXT=${NODE_NEXT[$NODE]:-0}
+    ASSIGNED=""
+    for ((K = 0; K < QUEUES; K++)); do
+        ASSIGNED="$ASSIGNED ${LOCAL[$(( (NEXT + K) % COUNT ))]}"
+    done
+    NODE_NEXT[$NODE]=$(( (NEXT + QUEUES) % COUNT ))
+    NIC_QUEUES[$PCI]=$QUEUES
+    NIC_WORKER_LIST[$PCI]=$(compress_list $ASSIGNED)
+done
+
+if [ $NOMINAL_RAM_GB -lt 8 ]; then
+    HEAP_MB=$((NOMINAL_RAM_GB * 256))
+elif [ $NOMINAL_RAM_GB -lt 32 ]; then
+    HEAP_MB=2048
+elif [ $NOMINAL_RAM_GB -lt 64 ]; then
+    HEAP_MB=3072
+elif [ $NOMINAL_RAM_GB -lt 256 ]; then
+    HEAP_MB=4096
+else
+    HEAP_MB=6144
+fi
+ACL_SESSIONS=$(min 500000 $((NOMINAL_RAM_GB * 62500)))
+ACL_HEAP_MB=$((ACL_SESSIONS * THREADS * ACL_SESSION_BYTES / 1048576 + 1))
+ROUTE_HEAP_MB=$(min 1536 $((HEAP_MB * 5 / 6)))
+[ $((ROUTE_HEAP_MB + ACL_HEAP_MB)) -gt $HEAP_MB ] && HEAP_MB=$((ROUTE_HEAP_MB + ACL_HEAP_MB))
+HEAP_MB=$(round_up $HEAP_MB $PAGE_MB)
+STATSEG_MB=$(( ROUTE_BUDGET * THREADS * 32 * 5 / 4 / 1048576 + 128 ))
+[ $STATSEG_MB -lt 256 ] && STATSEG_MB=256
+STATSEG_MB=$(round_up $STATSEG_MB $PAGE_MB)
+
+declare -A NODE_BUFFERS NODE_FLOOR NODE_DPDK_MB NODE_PAGES NODE_LIMIT NODE_ACTUAL
+MIN_BUFFERS=$(round_up 16384 $BUFFERS_PER_PAGE)
+for NODE in $POOL_NODES; do
+    RING=0
+    QUEUE_COUNT=0
+    for PCI in $PCI_DEVICES; do
+        [ "${NIC_NUMA[$PCI]}" = "$NODE" ] || continue
+        TX_QUEUES=$(min "$THREADS" "${NIC_TX_CAP[$PCI]}")
+        RING=$(( RING + ${NIC_QUEUES[$PCI]} * ${NIC_RX_DESC[$PCI]} + TX_QUEUES * ${NIC_TX_DESC[$PCI]} ))
+        QUEUE_COUNT=$(( QUEUE_COUNT + ${NIC_QUEUES[$PCI]} + TX_QUEUES ))
+    done
+    WANT=$(( RING * 3 / 2 + 2048 * THREADS ))
+    [ $WANT -lt 16384 ] && WANT=16384
+    NODE_BUFFERS[$NODE]=$(round_up $WANT $BUFFERS_PER_PAGE)
+    NODE_FLOOR[$NODE]=$(round_up $(( RING + 2048 * THREADS )) $BUFFERS_PER_PAGE)
+    NODE_DPDK_MB[$NODE]=$(( 16 + QUEUE_COUNT / 2 ))
+done
+
+LINUX_RESERVE_MB=$((TOTAL_RAM / 2))
+[ $LINUX_RESERVE_MB -gt 2048 ] && LINUX_RESERVE_MB=2048
+[ $((TOTAL_RAM / 4)) -gt $LINUX_RESERVE_MB ] && LINUX_RESERVE_MB=$((TOTAL_RAM / 4))
+HUGE_LIMIT=$(( (TOTAL_RAM - LINUX_RESERVE_MB) / PAGE_MB ))
+for NODE in $ALL_NODES; do
+    NODE_LIMIT[$NODE]=$(( ${NODE_MEM_MB[$NODE]:-0} * 3 / 4 / PAGE_MB ))
+done
+
+buffer_pages() {
+    echo $(( (${NODE_BUFFERS[$1]} - 1) / BUFFERS_PER_PAGE + 1 ))
+}
+
+compute_pages() {
+    local NODE MB
+    TOTAL_PAGES=0
+    for NODE in $ALL_NODES; do
+        NODE_PAGES[$NODE]=0
+        MB=0
+        if [[ " $POOL_NODES " == *" $NODE "* ]]; then
+            NODE_PAGES[$NODE]=$(buffer_pages "$NODE")
+            MB=${NODE_DPDK_MB[$NODE]}
+        fi
+        if [ "$NODE" = "$MAIN_NODE" ]; then
+            [ $HEAP_HUGE -eq 1 ] && MB=$((MB + HEAP_MB + PAGE_MB))
+            [ $STATSEG_HUGE -eq 1 ] && MB=$((MB + STATSEG_MB + PAGE_MB))
+        fi
+        NODE_PAGES[$NODE]=$(( ${NODE_PAGES[$NODE]} + (MB + PAGE_MB - 1) / PAGE_MB ))
+        TOTAL_PAGES=$((TOTAL_PAGES + ${NODE_PAGES[$NODE]}))
+    done
+}
+
+pages_fit() {
+    local NODE
+    [ $TOTAL_PAGES -le $HUGE_LIMIT ] || return 1
+    for NODE in $ALL_NODES; do
+        [ "${NODE_PAGES[$NODE]}" -le "${NODE_LIMIT[$NODE]}" ] || return 1
+    done
+}
+
+shrink_buffers() {
+    local NODE OTHER ALLOWED BUFFER_TOTAL EXCESS
+    for NODE in $POOL_NODES; do
+        OTHER=$(( ${NODE_PAGES[$NODE]} - $(buffer_pages "$NODE") ))
+        ALLOWED=$(( (${NODE_LIMIT[$NODE]} - OTHER) * BUFFERS_PER_PAGE ))
+        [ $ALLOWED -lt "${NODE_BUFFERS[$NODE]}" ] && NODE_BUFFERS[$NODE]=$ALLOWED
+    done
+    compute_pages
+    BUFFER_TOTAL=0
+    for NODE in $POOL_NODES; do
+        BUFFER_TOTAL=$((BUFFER_TOTAL + $(buffer_pages "$NODE")))
+    done
+    EXCESS=$((TOTAL_PAGES - HUGE_LIMIT))
+    if [ $EXCESS -gt 0 ] && [ $BUFFER_TOTAL -gt 0 ]; then
+        for NODE in $POOL_NODES; do
+            NODE_BUFFERS[$NODE]=$(( ${NODE_BUFFERS[$NODE]} * (BUFFER_TOTAL - EXCESS) / BUFFER_TOTAL ))
+        done
+    fi
+    for NODE in $POOL_NODES; do
+        NODE_BUFFERS[$NODE]=$(( ${NODE_BUFFERS[$NODE]} / BUFFERS_PER_PAGE * BUFFERS_PER_PAGE ))
+        if [ "${NODE_BUFFERS[$NODE]}" -lt "${NODE_FLOOR[$NODE]}" ]; then
+            NODE_BUFFERS[$NODE]=${NODE_FLOOR[$NODE]}
+            echo "WARNING: NUMA $NODE has too little memory for the planned buffers, using the minimum for its RX/TX rings"
+        fi
+    done
+    compute_pages
+}
+
+fit_memory() {
+    compute_pages
+    pages_fit && return
+    if [ $STATSEG_HUGE -eq 1 ]; then
+        STATSEG_HUGE=0
+        compute_pages
+        pages_fit && return
+    fi
+    if [ $HEAP_HUGE -eq 1 ]; then
+        HEAP_HUGE=0
+        compute_pages
+        pages_fit && return
+    fi
+    shrink_buffers
+}
+
+apply_hugepages() {
+    local NODE FILE SHORT=0
+    for NODE in $ALL_NODES; do
+        FILE="$SYS_NODE/node$NODE/hugepages/hugepages-${PAGE_KB}kB/nr_hugepages"
+        if [ ! -f "$FILE" ]; then
+            [ -d "$SYS_NODE/node$NODE" ] && continue
+            FILE=/proc/sys/vm/nr_hugepages
+        fi
+        echo "${NODE_PAGES[$NODE]}" > "$FILE"
+        NODE_ACTUAL[$NODE]=$(cat "$FILE")
+        [ "${NODE_ACTUAL[$NODE]:-0}" -lt "${NODE_PAGES[$NODE]}" ] && SHORT=1
+    done 2>/dev/null
+    return $SHORT
+}
+
+HEAP_HUGE=1
+STATSEG_HUGE=1
+fit_memory
+if ! apply_hugepages; then
+    echo 1 > /proc/sys/vm/compact_memory 2>/dev/null
+    if ! apply_hugepages; then
+        echo "WARNING: the kernel could not reserve all hugepages, fitting VPP into what was reserved"
+        HUGE_LIMIT=0
+        for NODE in $ALL_NODES; do
+            NODE_LIMIT[$NODE]=${NODE_ACTUAL[$NODE]:-0}
+            HUGE_LIMIT=$((HUGE_LIMIT + ${NODE_LIMIT[$NODE]}))
+        done
+        fit_memory
+        apply_hugepages
+    fi
+fi
+
+for NODE in $ALL_NODES; do
+    echo "NUMA $NODE: ${NODE_PAGES[$NODE]} hugepages of ${PAGE_KB}kB, buffers ${NODE_BUFFERS[$NODE]:-0}"
+done
+echo "Main heap: ${HEAP_MB}MB$([ $HEAP_HUGE -eq 1 ] && echo ' on hugepages'), stats segment: ${STATSEG_MB}MB$([ $STATSEG_HUGE -eq 1 ] && echo ' on hugepages')"
+
+MAX_MAP_COUNT=$((TOTAL_PAGES * 2 + 1024))
+[ $MAX_MAP_COUNT -lt 65536 ] && MAX_MAP_COUNT=65536
 
 cat > /etc/sysctl.d/80-vpp.conf <<EOFSYSCTL
-vm.nr_hugepages=$NR_HUGEPAGES
-vm.max_map_count=$VM_MAX_MAP_COUNT
+vm.max_map_count=$MAX_MAP_COUNT
 vm.hugetlb_shm_group=0
-kernel.shmmax=$KERNEL_SHMMAX
 EOFSYSCTL
 
 cat > /etc/sysctl.d/81-vpp-netlink.conf <<EOFNETLINK
-net.core.rmem_default=$NETLINK_MEM
-net.core.wmem_default=$NETLINK_MEM
-net.core.rmem_max=$((NETLINK_MEM * 2))
-net.core.wmem_max=$((NETLINK_MEM * 2))
-net.core.netdev_max_backlog=300000
-net.core.netdev_budget=50000
-net.core.netdev_budget_usecs=8000
+net.core.rmem_default=67108864
+net.core.wmem_default=67108864
+net.core.rmem_max=268435456
+net.core.wmem_max=268435456
+net.core.netdev_max_backlog=65536
+net.core.netdev_budget=600
+net.core.netdev_budget_usecs=4000
 net.core.somaxconn=65535
 net.core.optmem_max=67108864
 net.ipv4.tcp_max_syn_backlog=65535
-net.ipv4.tcp_mem=67108864 134217728 268435456
-net.ipv4.udp_mem=67108864 134217728 268435456
 net.ipv4.tcp_rmem=4096 87380 67108864
 net.ipv4.tcp_wmem=4096 65536 67108864
 net.ipv4.udp_rmem_min=16384
@@ -895,9 +739,6 @@ net.ipv6.conf.all.accept_redirects=0
 EOFNETLINK
 
 cat > /etc/sysctl.d/82-vpp-performance.conf <<EOFPERF
-kernel.sched_min_granularity_ns=10000000
-kernel.sched_wakeup_granularity_ns=15000000
-kernel.sched_migration_cost_ns=5000000
 kernel.sched_autogroup_enabled=0
 kernel.numa_balancing=0
 vm.zone_reclaim_mode=0
@@ -907,81 +748,113 @@ vm.dirty_background_ratio=10
 vm.vfs_cache_pressure=50
 EOFPERF
 
-sysctl -p -f /etc/sysctl.d/80-vpp.conf >/dev/null 2>&1
-sysctl -p -f /etc/sysctl.d/81-vpp-netlink.conf >/dev/null 2>&1
-sysctl -p -f /etc/sysctl.d/82-vpp-performance.conf >/dev/null 2>&1
+sysctl -q -p /etc/sysctl.d/80-vpp.conf >/dev/null 2>&1
+sysctl -q -p /etc/sysctl.d/81-vpp-netlink.conf >/dev/null 2>&1
+sysctl -q -p /etc/sysctl.d/82-vpp-performance.conf >/dev/null 2>&1
 
-if [ "$DEPLOYMENT_PROFILE" = "micro" ] || [ "$DEPLOYMENT_PROFILE" = "minimal" ]; then
-    SCHEDULER_POLICY=""
-    SCHEDULER_PRIORITY=""
-else
-    SCHEDULER_POLICY="rr"
-    SCHEDULER_PRIORITY=10
+for GOVERNOR in "$SYS_CPU"/cpu[0-9]*/cpufreq/scaling_governor; do
+    [ -w "$GOVERNOR" ] && echo performance > "$GOVERNOR"
+done 2>/dev/null
+
+ISOLATED=""
+for CORE in $WORKER_CORES; do
+    ISOLATED="$ISOLATED ${CORE_CPUS[$CORE]}"
+done
+[ $MAIN_DEDICATED -eq 1 ] && ISOLATED="$ISOLATED ${CORE_CPUS[$MAIN_CORE]}"
+ISOLATED_LIST=$(compress_list $ISOLATED)
+HOUSEKEEPING_LIST=$(compress_list $(for CPU in $ONLINE_CPUS; do [[ " $ISOLATED " == *" $CPU "* ]] || echo "$CPU"; done))
+ISOLATION_ARGS=""
+[ -n "$ISOLATED_LIST" ] && ISOLATION_ARGS="isolcpus=managed_irq,domain,$ISOLATED_LIST nohz_full=$ISOLATED_LIST rcu_nocbs=$ISOLATED_LIST irqaffinity=$HOUSEKEEPING_LIST"
+
+if [ -n "$ISOLATED_LIST" ]; then
+    cpu_mask "$HOUSEKEEPING_LIST" > /proc/irq/default_smp_affinity 2>/dev/null
+    for IRQ in /proc/irq/[0-9]*; do
+        echo "$HOUSEKEEPING_LIST" > "$IRQ/smp_affinity_list"
+    done 2>/dev/null
 fi
 
-case "$DEPLOYMENT_PROFILE" in
-    micro|minimal) RX_DESC=1024; TX_DESC=1024 ;;
-    small)         RX_DESC=2048; TX_DESC=2048 ;;
-    medium)        RX_DESC=4096; TX_DESC=4096 ;;
-    large|extreme) RX_DESC=4096; TX_DESC=4096 ;;
-esac
-
-modprobe vfio-pci 2>/dev/null || true
-modprobe uio_pci_generic 2>/dev/null || true
-
-if [ -d /sys/module/vfio ]; then
-    echo 1 > /sys/module/vfio/parameters/enable_unsafe_noiommu_mode 2>/dev/null || true
+if [ -f /etc/systemd/system/vpp-irq-affinity.service ]; then
+    systemctl disable vpp-irq-affinity.service >/dev/null 2>&1
+    rm -f /etc/systemd/system/vpp-irq-affinity.service /usr/local/bin/vpp-irq-affinity.sh
+    systemctl daemon-reload
 fi
 
-bind_to_dpdk() {
-    local PCI_ADDR=$1
-    local IFACE=""
-    
-    for net in /sys/bus/pci/devices/$PCI_ADDR/net/*; do
-        [ -d "$net" ] && IFACE=$(basename "$net") && break
+update_kernel_cmdline() {
+    grep -q '^GRUB_CMDLINE_LINUX="' "$GRUB_DEFAULTS" 2>/dev/null || return 0
+    local CURRENT=$(sed -n 's/^GRUB_CMDLINE_LINUX="\([^"]*\)".*$/\1/p' "$GRUB_DEFAULTS" | head -1)
+    local ARG
+    local -a ARGS KEPT WANTED
+    read -ra ARGS <<< "$CURRENT"
+    for ARG in "${ARGS[@]}"; do
+        case "$ARG" in
+            isolcpus=*|nohz_full=*|rcu_nocbs=*|irqaffinity=*|hugepages=*) ;;
+            *) KEPT+=("$ARG") ;;
+        esac
     done
-    
-    local CURRENT_DRIVER=""
-    [ -L "/sys/bus/pci/devices/$PCI_ADDR/driver" ] && \
-        CURRENT_DRIVER=$(basename $(readlink /sys/bus/pci/devices/$PCI_ADDR/driver))
-    
-    case "$CURRENT_DRIVER" in
-        mlx4_core|mlx5_core) return 0 ;;
-    esac
-    
-    [ -n "$IFACE" ] && ip link set "$IFACE" down 2>/dev/null || true
-    
-    [ "$CURRENT_DRIVER" = "vfio-pci" ] || [ "$CURRENT_DRIVER" = "uio_pci_generic" ] && return 0
-    
-    [ -n "$CURRENT_DRIVER" ] && {
-        echo "$PCI_ADDR" > /sys/bus/pci/devices/$PCI_ADDR/driver/unbind 2>/dev/null || true
-        sleep 0.3
-    }
-    
-    local VENDOR_ID=$(cat /sys/bus/pci/devices/$PCI_ADDR/vendor 2>/dev/null | sed 's/0x//')
-    local DEVICE_ID=$(cat /sys/bus/pci/devices/$PCI_ADDR/device 2>/dev/null | sed 's/0x//')
-    
-    if [ -d /sys/bus/pci/drivers/vfio-pci ]; then
-        echo "$VENDOR_ID $DEVICE_ID" > /sys/bus/pci/drivers/vfio-pci/new_id 2>/dev/null || true
-        echo "$PCI_ADDR" > /sys/bus/pci/drivers/vfio-pci/bind 2>/dev/null || {
-            echo "$VENDOR_ID $DEVICE_ID" > /sys/bus/pci/drivers/uio_pci_generic/new_id 2>/dev/null || true
-            echo "$PCI_ADDR" > /sys/bus/pci/drivers/uio_pci_generic/bind 2>/dev/null || true
-        }
+    read -ra WANTED <<< "$ISOLATION_ARGS"
+    WANTED=("${KEPT[@]}" "${WANTED[@]}")
+    [ "${WANTED[*]}" = "${ARGS[*]}" ] && return 0
+    cp "$GRUB_DEFAULTS" "$GRUB_DEFAULTS.backup.$(date +%Y%m%d%H%M%S)"
+    awk -v line="GRUB_CMDLINE_LINUX=\"${WANTED[*]}\"" '
+        /^GRUB_CMDLINE_LINUX="/ && !done { print line; done = 1; next }
+        { print }
+    ' "$GRUB_DEFAULTS" > "$GRUB_DEFAULTS.tmp" && mv "$GRUB_DEFAULTS.tmp" "$GRUB_DEFAULTS"
+    if [ -d /run/floofos/persist/boot ]; then
+        /usr/bin/floof-cli --boot-menu >/dev/null 2>&1
     else
-        echo "$VENDOR_ID $DEVICE_ID" > /sys/bus/pci/drivers/uio_pci_generic/new_id 2>/dev/null || true
-        echo "$PCI_ADDR" > /sys/bus/pci/drivers/uio_pci_generic/bind 2>/dev/null || true
+        update-grub >/dev/null 2>&1
     fi
+    echo "Kernel command line updated: ${WANTED[*]}"
 }
 
-for PCI in $PCI_DEVICES; do
-    bind_to_dpdk "$PCI"
-done
+running_argument() {
+    tr ' ' '\n' < /proc/cmdline | sed -n "s/^$1=//p" | tail -1
+}
+
+REBOOT_REQUIRED=0
+if [ $IS_LIVE -eq 0 ]; then
+    update_kernel_cmdline
+    [ "$(running_argument nohz_full)" = "$ISOLATED_LIST" ] || REBOOT_REQUIRED=1
+fi
+
+check_pcie_links() {
+    [ $IS_VM -eq 0 ] || return 0
+    local -A SLOT_SPEED SLOT_DEVICE
+    local PCI SLOT DEVICE RATE WIDTH MAX_RATE MAX_WIDTH LANE AVAILABLE
+    for PCI in $PCI_DEVICES; do
+        SLOT=$(get_pci_slot "$PCI")
+        SLOT_SPEED[$SLOT]=$(( ${SLOT_SPEED[$SLOT]:-0} + ${NIC_SPEEDS[$PCI]} ))
+        [ -n "${SLOT_DEVICE[$SLOT]}" ] || SLOT_DEVICE[$SLOT]=$PCI
+    done
+    for SLOT in "${!SLOT_DEVICE[@]}"; do
+        DEVICE="/sys/bus/pci/devices/${SLOT_DEVICE[$SLOT]}"
+        RATE=$(awk '{print $1}' "$DEVICE/current_link_speed" 2>/dev/null)
+        WIDTH=$(cat "$DEVICE/current_link_width" 2>/dev/null)
+        MAX_RATE=$(awk '{print $1}' "$DEVICE/max_link_speed" 2>/dev/null)
+        MAX_WIDTH=$(cat "$DEVICE/max_link_width" 2>/dev/null)
+        case "$RATE" in
+            2.5) LANE=2000 ;;
+            5.0) LANE=4000 ;;
+            8.0) LANE=7877 ;;
+            16.0) LANE=15754 ;;
+            32.0) LANE=31508 ;;
+            64.0) LANE=60500 ;;
+            *) continue ;;
+        esac
+        [[ $WIDTH =~ ^[0-9]+$ ]] || continue
+        AVAILABLE=$((LANE * WIDTH))
+        if [ "$RATE" != "$MAX_RATE" ] || [ "$WIDTH" != "$MAX_WIDTH" ]; then
+            echo "WARNING: PCIe link of ${SLOT_DEVICE[$SLOT]} runs at $RATE GT/s x$WIDTH, the card supports $MAX_RATE GT/s x$MAX_WIDTH"
+        fi
+        if [ $AVAILABLE -lt "${SLOT_SPEED[$SLOT]}" ]; then
+            echo "WARNING: PCIe link of ${SLOT_DEVICE[$SLOT]} carries about $((AVAILABLE / 1000))Gbps, its ports need $(( ${SLOT_SPEED[$SLOT]} / 1000 ))Gbps"
+        fi
+    done
+}
+
+check_pcie_links
 
 [ -f "$CONF" ] && cp "$CONF" "${CONF}.backup.$(date +%Y%m%d%H%M%S)"
-
-NUM_MBUFS=$((BUFFERS_PER_NUMA * NUMA_NODES * 2))
-[ $NUM_MBUFS -lt 65536 ] && NUM_MBUFS=65536
-[ $NUM_MBUFS -gt 1048576 ] && NUM_MBUFS=1048576
 
 cp "$TEMPLATE" "$CONF"
 
@@ -990,90 +863,64 @@ if [ $IS_VM -eq 1 ]; then
 fi
 
 CPU_SECTION="cpu {
-  main-core $MAIN_CORE
+  main-core $MAIN_CPU"
+[ -n "$WORKER_LIST" ] && CPU_SECTION="$CPU_SECTION
   corelist-workers $WORKER_LIST"
-[ -n "$SCHEDULER_POLICY" ] && CPU_SECTION="$CPU_SECTION
-  scheduler-policy $SCHEDULER_POLICY
-  scheduler-priority $SCHEDULER_PRIORITY"
 CPU_SECTION="$CPU_SECTION
 }"
 
 MEMORY_SECTION="memory {
-  main-heap-size ${HEAP_SIZE_MB}M
-  main-heap-page-size default-hugepage
+  main-heap-size ${HEAP_MB}M"
+[ $HEAP_HUGE -eq 1 ] && MEMORY_SECTION="$MEMORY_SECTION
+  main-heap-page-size default-hugepage"
+MEMORY_SECTION="$MEMORY_SECTION
 }"
 
 STATSEG_SECTION="statseg {
-  size ${STATSEG_SIZE}M
-  page-size default-hugepage
-  per-node-counters on
+  size ${STATSEG_MB}M"
+[ $STATSEG_HUGE -eq 1 ] && STATSEG_SECTION="$STATSEG_SECTION
+  page-size default-hugepage"
+STATSEG_SECTION="$STATSEG_SECTION
+  per-node-counters off
 }"
 
 BUFFERS_SECTION="buffers {
-  buffers-per-numa ${BUFFERS_PER_NUMA}
-  default data-size 2048
-  page-size default-hugepage
-}"
-
-DPDK_SECTION="dpdk {
-  socket-mem $SOCKET_MEM_STR"
-[ $IS_VM -eq 0 ] && DPDK_SECTION="$DPDK_SECTION
-  num-mbufs $NUM_MBUFS"
-
-for PCI in $PCI_DEVICES; do
-    nic_speed=${NIC_SPEEDS[$PCI]}
-    nic_name=${NIC_VPP_NAME[$PCI]}
-    nic_workers=${NIC_WORKER_LIST[$PCI]}
-    
-    if [ $nic_speed -ge 100000 ]; then
-        nic_rx_desc=8192
-        nic_tx_desc=8192
-        nic_queues=16
-    elif [ $nic_speed -ge 40000 ]; then
-        nic_rx_desc=4096
-        nic_tx_desc=4096
-        nic_queues=8
-    elif [ $nic_speed -ge 10000 ]; then
-        nic_rx_desc=$RX_DESC
-        nic_tx_desc=$TX_DESC
-        nic_queues=4
-    elif [ $nic_speed -ge 2500 ]; then
-        nic_rx_desc=2048
-        nic_tx_desc=2048
-        nic_queues=2
-    else
-        nic_rx_desc=1024
-        nic_tx_desc=1024
-        nic_queues=1
-    fi
-    
-    if [ -n "$nic_workers" ] && [ "$nic_workers" != "-1" ]; then
-        worker_count=0
-        if echo "$nic_workers" | grep -q "-"; then
-            w_start=$(echo "$nic_workers" | cut -d'-' -f1)
-            w_end=$(echo "$nic_workers" | cut -d'-' -f2)
-            worker_count=$((w_end - w_start + 1))
-        else
-            worker_count=1
-        fi
-        [ $nic_queues -gt $worker_count ] && nic_queues=$worker_count
-    fi
-    
-    [ $nic_queues -lt 1 ] && nic_queues=1
-    
-    DPDK_SECTION="$DPDK_SECTION
-  dev $PCI {
-    name $nic_name"
-    [ -n "$nic_workers" ] && [ "$nic_workers" != "-1" ] && DPDK_SECTION="$DPDK_SECTION
-    workers $nic_workers"
-    DPDK_SECTION="$DPDK_SECTION
-    num-rx-queues $nic_queues
-    num-tx-queues $nic_queues
-    num-rx-desc $nic_rx_desc
-    num-tx-desc $nic_tx_desc
+  buffers-per-numa $MIN_BUFFERS
+  default data-size 2048"
+for NODE in $POOL_NODES; do
+    BUFFERS_SECTION="$BUFFERS_SECTION
+  numa $NODE {
+    buffers ${NODE_BUFFERS[$NODE]}
   }"
 done
+BUFFERS_SECTION="$BUFFERS_SECTION
+}"
 
+PHYSMEM_SECTION=""
+BUFFER_MEM_MB=0
+for NODE in $POOL_NODES; do
+    BUFFER_MEM_MB=$(( BUFFER_MEM_MB + $(buffer_pages "$NODE") * PAGE_MB ))
+done
+if [ $BUFFER_MEM_MB -gt 12288 ]; then
+    PHYSMEM_SECTION="physmem {
+  max-size $(( (BUFFER_MEM_MB * 5 / 4 + 1023) / 1024 ))G
+}
+"
+fi
+
+DPDK_SECTION="dpdk {"
+for PCI in $PCI_DEVICES; do
+    DPDK_SECTION="$DPDK_SECTION
+  dev $PCI {
+    name ${NIC_VPP_NAME[$PCI]}"
+    [ -n "${NIC_WORKER_LIST[$PCI]}" ] && DPDK_SECTION="$DPDK_SECTION
+    workers ${NIC_WORKER_LIST[$PCI]}"
+    DPDK_SECTION="$DPDK_SECTION
+    num-rx-queues ${NIC_QUEUES[$PCI]}
+    num-rx-desc ${NIC_RX_DESC[$PCI]}
+    num-tx-desc ${NIC_TX_DESC[$PCI]}
+  }"
+done
 DPDK_SECTION="$DPDK_SECTION
 }"
 
@@ -1084,7 +931,8 @@ $MEMORY_SECTION
 $STATSEG_SECTION
 
 $BUFFERS_SECTION
-"
+
+$PHYSMEM_SECTION"
 
 TEMP_FILE=$(mktemp)
 awk -v insert="$DYNAMIC_SECTIONS" '
@@ -1104,121 +952,23 @@ awk -v replacement="$DPDK_SECTION" '
 { print }
 ' "$CONF" > "$TEMP_FILE"
 mv "$TEMP_FILE" "$CONF"
+chmod 644 "$CONF"
 
-if [ "$DEPLOYMENT_PROFILE" != "minimal" ] && [ "$DEPLOYMENT_PROFILE" != "micro" ]; then
-    if [ $IS_VM -eq 1 ]; then
-        ACL_HEAP="64M"
-    elif [ "$DEPLOYMENT_PROFILE" = "large" ] || [ "$DEPLOYMENT_PROFILE" = "extreme" ]; then
-        ACL_HEAP="1G"
-    else
-        ACL_HEAP="256M"
-    fi
-    
-    cat >> "$CONF" <<EOF
+if [ $NOMINAL_RAM_GB -lt 8 ]; then
+    ACL_MEMORY="256M"
+else
+    ACL_MEMORY="1G"
+fi
+
+cat >> "$CONF" <<EOF
 
 acl-plugin {
   connection hash buckets 65536
-  connection hash memory $ACL_HEAP
-  connection count max 500000
-  hash lookup heap size $ACL_HEAP
+  connection hash memory $ACL_MEMORY
+  connection count max $ACL_SESSIONS
   use tuple merge 1
 }
 EOF
-fi
-
-if [ "$DEPLOYMENT_PROFILE" != "micro" ] && [ "$DEPLOYMENT_PROFILE" != "minimal" ]; then
-    IRQ_TARGET_CORE=0
-    
-    IRQ_SCRIPT="/usr/local/bin/vpp-irq-affinity.sh"
-    
-    cat > "$IRQ_SCRIPT" <<'EOFIRQSCRIPT'
-#!/bin/bash
-TARGET_CORE=${1:-0}
-
-for pci_dir in /sys/bus/pci/devices/*; do
-    [ -d "$pci_dir" ] || continue
-    pci=$(basename "$pci_dir")
-    
-    driver_link="$pci_dir/driver"
-    [ -L "$driver_link" ] || continue
-    driver=$(basename $(readlink "$driver_link"))
-    
-    [ "$driver" = "vfio-pci" ] || [ "$driver" = "uio_pci_generic" ] || continue
-    
-    bus_id=$(echo $pci | cut -d':' -f2-)
-    irq_nums=$(grep "$bus_id" /proc/interrupts 2>/dev/null | awk -F: '{print $1}' | tr -d ' ')
-    
-    for irq in $irq_nums; do
-        [ -n "$irq" ] && [ -d "/proc/irq/$irq" ] && {
-            echo $TARGET_CORE > /proc/irq/$irq/smp_affinity_list 2>/dev/null
-        }
-    done
-done
-EOFIRQSCRIPT
-    
-    chmod +x "$IRQ_SCRIPT"
-    "$IRQ_SCRIPT" $IRQ_TARGET_CORE
-    
-    cat > /etc/systemd/system/vpp-irq-affinity.service <<EOFIRQSVC
-[Unit]
-Description=VPP IRQ Affinity Tuning
-After=network-pre.target
-Before=vpp.service
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=$IRQ_SCRIPT $IRQ_TARGET_CORE
-
-[Install]
-WantedBy=multi-user.target
-EOFIRQSVC
-    
-    systemctl daemon-reload
-    systemctl enable vpp-irq-affinity.service >/dev/null 2>&1
-fi
-
-REBOOT_REQUIRED=0
-
-if [ "$DEPLOYMENT_PROFILE" != "micro" ] && [ "$DEPLOYMENT_PROFILE" != "minimal" ]; then
-    if [ $PHYSICAL_CORES -ge 4 ] && [ $IS_VM -eq 0 ]; then
-        if [ $NUMA_NODES -gt 1 ]; then
-            ISOLATE_RANGES=""
-            for node in $(seq 0 $((NUMA_NODES-1))); do
-                node_start=${NUMA_CPUS_START[$node]}
-                node_end=${NUMA_CPUS_END[$node]}
-                
-                if [ $node -eq 0 ]; then
-                    iso_start=$((node_start + 2))
-                else
-                    iso_start=$((node_start + 1))
-                fi
-                
-                if [ $iso_start -lt $node_end ]; then
-                    [ -n "$ISOLATE_RANGES" ] && ISOLATE_RANGES="${ISOLATE_RANGES},"
-                    ISOLATE_RANGES="${ISOLATE_RANGES}${iso_start}-${node_end}"
-                fi
-            done
-        else
-            iso_start=2
-            iso_end=$((LOGICAL_CORES - 1))
-            [ $iso_start -lt $iso_end ] && ISOLATE_RANGES="${iso_start}-${iso_end}"
-        fi
-        
-        if [ -n "$ISOLATE_RANGES" ]; then
-            if ! grep -q "isolcpus=" /etc/default/grub 2>/dev/null; then
-                cp /etc/default/grub /etc/default/grub.backup.$(date +%Y%m%d%H%M%S)
-                
-                sed -i "s/^GRUB_CMDLINE_LINUX=\"/GRUB_CMDLINE_LINUX=\"isolcpus=${ISOLATE_RANGES} nohz_full=${ISOLATE_RANGES} rcu_nocbs=${ISOLATE_RANGES} /" /etc/default/grub
-                
-                update-grub >/dev/null 2>&1
-                
-                REBOOT_REQUIRED=1
-                echo "CPU isolation configured: $ISOLATE_RANGES (reboot required)"
-            fi
-        fi
-    fi
-fi
 
 {
     echo "{"
@@ -1249,34 +999,18 @@ EOFJSON
 
 echo "Interface map written to $INTERFACE_MAP"
 
-ACTUAL_WORKERS=$(echo "$WORKER_LIST" | tr ',' '\n' | while read range; do
-    if echo "$range" | grep -q '-'; then
-        start=$(echo "$range" | cut -d'-' -f1)
-        end=$(echo "$range" | cut -d'-' -f2)
-        echo $((end - start + 1))
-    else
-        echo 1
-    fi
-done | awk '{sum+=$1} END {print sum}')
-
 echo ""
 echo "VPP Configuration Summary"
-echo "Profile: $DEPLOYMENT_PROFILE"
-if [ $HT_ENABLED -eq 1 ]; then
-    echo "CPU: $PHYSICAL_CORES physical ($LOGICAL_CORES logical), $NUMA_NODES NUMA"
-else
-    echo "CPU: $CPU_CORES cores, $NUMA_NODES NUMA"
-fi
-echo "Main: core $MAIN_CORE"
-echo "Workers: $WORKER_LIST ($ACTUAL_WORKERS total)"
-echo "Memory: socket-mem $SOCKET_MEM_STR MB, heap ${HEAP_SIZE_MB}MB"
-echo "Buffers: $BUFFERS_PER_NUMA per-numa, hugepages $NR_HUGEPAGES"
+echo "CPU: $LOGICAL_COUNT logical, $CORE_COUNT physical, NUMA nodes $POOL_NODES"
+echo "Main: CPU $MAIN_CPU ($([ $MAIN_DEDICATED -eq 1 ] && echo dedicated || echo 'shared with Linux'))"
+echo "Workers: ${WORKER_LIST:-none} (${#WORKER_CPUS[@]} total)"
+echo "Linux and BIRD: CPU $HOUSEKEEPING_LIST"
+echo "Memory: heap ${HEAP_MB}MB, stats ${STATSEG_MB}MB, hugepages $TOTAL_PAGES x ${PAGE_KB}kB"
 echo "NICs: $NIC_COUNT interfaces"
 for PCI in $PCI_DEVICES; do
-    echo "  ${NIC_VPP_NAME[$PCI]} -> ${NIC_LINUX_NAME[$PCI]} (workers: ${NIC_WORKER_LIST[$PCI]:-shared})"
+    echo "  ${NIC_VPP_NAME[$PCI]} -> ${NIC_LINUX_NAME[$PCI]} (rx queues ${NIC_QUEUES[$PCI]}, workers ${NIC_WORKER_LIST[$PCI]:-any}, desc ${NIC_RX_DESC[$PCI]}/${NIC_TX_DESC[$PCI]})"
 done
-[ -n "$SCHEDULER_POLICY" ] && echo "Scheduler: $SCHEDULER_POLICY"
-[ $REBOOT_REQUIRED -eq 1 ] && echo "Note: Reboot required for CPU isolation"
+[ $REBOOT_REQUIRED -eq 1 ] && echo "Note: Reboot required to apply CPU isolation ${ISOLATED_LIST:-removal}"
 echo "Done at $(date)"
 
 exit 0

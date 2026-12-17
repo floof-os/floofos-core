@@ -1,0 +1,48 @@
+#!/bin/sh
+
+# FloofOS - Fast Line-rate Offload On Fabric Operating System
+# Copyright (C) 2025 FloofOS Networks <dev@floofos.io>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License.
+
+floofos_argument()
+{
+	for argument in $(cat /proc/cmdline); do
+		case "$argument" in
+			"$1"=*) echo "${argument#*=}" ;;
+		esac
+	done
+}
+
+mountroot()
+{
+	image=$(floofos_argument floofos-image)
+	persist=$(floofos_argument floofos-persist)
+	if [ -z "$image" ] || [ -z "$persist" ]; then
+		panic "FloofOS: floofos-image= or floofos-persist= is missing on the kernel command line"
+	fi
+
+	for module in ext4 squashfs loop overlay; do
+		modprobe -q "$module"
+	done
+
+	wait_for_udev 10
+	device="/dev/disk/by-uuid/$persist"
+	tries=0
+	while [ ! -b "$device" ] && [ "$tries" -lt 60 ]; do
+		sleep 1
+		tries=$((tries + 1))
+	done
+	[ -b "$device" ] || panic "FloofOS: image partition $persist not found"
+
+	base="/run/floofos/persist/boot/$image"
+	mkdir -p /run/floofos/persist /run/floofos/image
+	mount -t ext4 -o noatime "$device" /run/floofos/persist || panic "FloofOS: cannot mount image partition $device"
+	[ -f "$base/$image.squashfs" ] || panic "FloofOS: image $image is not installed on $device"
+	loop=$(losetup -f --show -r "$base/$image.squashfs") || panic "FloofOS: cannot attach image $image"
+	mount -t squashfs -o ro "$loop" /run/floofos/image || panic "FloofOS: cannot mount image $image"
+	mkdir -p "$base/rw/upper" "$base/rw/work"
+	mount -t overlay -o "lowerdir=/run/floofos/image,upperdir=$base/rw/upper,workdir=$base/rw/work" overlay "$rootmnt" || panic "FloofOS: cannot mount the root file system of image $image"
+}

@@ -1,0 +1,27 @@
+#!/bin/sh
+
+# FloofOS - Fast Line-rate Offload On Fabric Operating System
+# Copyright (C) 2025 FloofOS Networks <dev@floofos.io>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License.
+
+PREREQ=""
+
+prereqs()
+{
+	echo "$PREREQ"
+}
+
+case "$1" in
+	prereqs)
+		prereqs
+		exit 0
+		;;
+esac
+
+. /usr/share/initramfs-tools/hook-functions
+
+manual_add_modules ext4 squashfs loop overlay
+copy_exec /sbin/losetup /sbin

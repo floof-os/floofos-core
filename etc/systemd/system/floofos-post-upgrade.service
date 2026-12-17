@@ -1,0 +1,19 @@
+# FloofOS - Fast Line-rate Offload On Fabric Operating System
+# Copyright (C) 2025 FloofOS Networks <dev@floofos.io>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License.
+
+[Unit]
+Description=FloofOS Configuration Upgrade
+After=netns-dataplane.service vpp.service bird-dataplane.service nftables-dataplane.service rsyslog.service
+Requires=netns-dataplane.service
+ConditionPathExists=/var/lib/floofctl/upgraded-from
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/ip netns exec dataplane /usr/bin/floof-cli --post-upgrade
+
+[Install]
+WantedBy=multi-user.target

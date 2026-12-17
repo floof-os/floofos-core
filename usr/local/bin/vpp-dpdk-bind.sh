@@ -1,14 +1,27 @@
 #!/bin/bash
 
-modprobe vfio-pci 2>/dev/null || true
-modprobe uio_pci_generic 2>/dev/null || true
+NIC_DIR="/run/floofos/nic"
+NIC_SPEED_DIR="/run/floofos/nic-speed"
+mkdir -p "$NIC_DIR" "$NIC_SPEED_DIR"
 
-if [ -d /sys/module/vfio ]; then
-    echo 1 > /sys/module/vfio/parameters/enable_unsafe_noiommu_mode 2>/dev/null || true
+NOIOMMU="/sys/module/vfio/parameters/enable_unsafe_noiommu_mode"
+
+IOMMU=0
+for GROUP in /sys/kernel/iommu_groups/[0-9]*; do
+    [ -d "$GROUP" ] && IOMMU=1 && break
+done
+
+modprobe vfio-pci 2>/dev/null || true
+if [ $IOMMU -eq 1 ]; then
+    TARGETS="vfio-pci"
+    [ -e "$NOIOMMU" ] && echo N > "$NOIOMMU" 2>/dev/null
+else
+    TARGETS="vfio-pci uio_pci_generic"
+    modprobe uio_pci_generic 2>/dev/null || true
+    [ -e "$NOIOMMU" ] && echo Y > "$NOIOMMU" 2>/dev/null
 fi
 
-NIC_SPEED_DIR="/run/floofos/nic-speed"
-mkdir -p "$NIC_SPEED_DIR"
+udevadm settle --timeout=30 2>/dev/null || true
 
 nic_max_speed() {
     ethtool "$1" 2>/dev/null | awk '
@@ -30,81 +43,105 @@ nic_max_speed() {
     '
 }
 
-get_pci_address() {
-    local DEV_PATH="$1"
-    local RESOLVED=$(readlink -f "$DEV_PATH")
-    
-    if echo "$RESOLVED" | grep -qE '/virtio[0-9]+$'; then
-        echo "$RESOLVED" | grep -oE '[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]' | tail -1
-    else
-        basename "$RESOLVED"
-    fi
+ethtool_max() {
+    ethtool "$1" "$2" 2>/dev/null | awk -v key="$3:" '
+        /^Pre-set maximums/ { block = 1; next }
+        /^Current hardware settings/ { block = 0 }
+        block && $1 == key && $2 ~ /^[0-9]+$/ { print $2; exit }
+    '
 }
 
-PCI_DEVICES=""
-for dev in /sys/class/net/*/device; do
-    [ -L "$dev" ] || continue
-    IFACE=$(basename $(dirname $dev))
-    [ "$IFACE" = "lo" ] && continue
-    PCI=$(get_pci_address "$dev")
-    [ -n "$PCI" ] && echo "$PCI" | grep -qE '^[0-9a-f]{4}:' && PCI_DEVICES="$PCI_DEVICES $PCI"
-done
+nic_iface() {
+    local NET
+    for NET in "$1"/net/* "$1"/virtio*/net/*; do
+        [ -d "$NET" ] && basename "$NET" && return
+    done
+}
 
-[ -z "$PCI_DEVICES" ] && {
-    PCI_DEVICES=$(lspci -D 2>/dev/null | grep -E 'Ethernet|Network' | awk '{print $1}')
+current_driver() {
+    [ -L "$1/driver" ] && basename "$(readlink "$1/driver")"
+}
+
+unsupported_driver() {
+    case "$1" in
+        tg3|bnx2x|sfc|sfc_siena|be2net|qlcnic|netxen_nic) return 0 ;;
+    esac
+    return 1
+}
+
+save_capabilities() {
+    local PCI=$1 IFACE=$2 DRIVER=$3
+    local SPEED=$(nic_max_speed "$IFACE")
+    [ -n "$SPEED" ] && echo "$SPEED" > "$NIC_SPEED_DIR/$PCI"
+    local COMBINED=$(ethtool_max -l "$IFACE" Combined)
+    local RX_CHANNELS=$(ethtool_max -l "$IFACE" RX)
+    local QUEUES=${COMBINED:-0}
+    [ "${RX_CHANNELS:-0}" -gt "$QUEUES" ] && QUEUES=$RX_CHANNELS
+    {
+        echo "driver=$DRIVER"
+        [ "$QUEUES" -gt 0 ] && echo "max_queues=$QUEUES"
+        echo "max_rx_desc=$(ethtool_max -g "$IFACE" RX)"
+        echo "max_tx_desc=$(ethtool_max -g "$IFACE" TX)"
+    } > "$NIC_DIR/$PCI"
 }
 
 bind_to_dpdk() {
-    local PCI_ADDR=$1
-    local IFACE=""
-    
-    for net in /sys/bus/pci/devices/$PCI_ADDR/net/*; do
-        [ -d "$net" ] && IFACE=$(basename "$net") && break
-    done
-    
-    if [ -n "$IFACE" ]; then
-        local SPEED=$(nic_max_speed "$IFACE")
-        [ -n "$SPEED" ] && echo "$SPEED" > "$NIC_SPEED_DIR/$PCI_ADDR"
+    local PCI=$1
+    local DEV="/sys/bus/pci/devices/$PCI"
+    local DRIVER=$(current_driver "$DEV")
+    local IFACE=$(nic_iface "$DEV")
+    local TARGET
+
+    if unsupported_driver "$DRIVER"; then
+        echo "NIC $PCI: VPP has no driver for $DRIVER cards, left to Linux"
+        return 0
     fi
-    
-    local CURRENT_DRIVER=""
-    [ -L "/sys/bus/pci/devices/$PCI_ADDR/driver" ] && \
-        CURRENT_DRIVER=$(basename $(readlink /sys/bus/pci/devices/$PCI_ADDR/driver))
-    
-    case "$CURRENT_DRIVER" in
+
+    case "$DRIVER" in
+        vfio-pci|uio_pci_generic)
+            return 0
+            ;;
         mlx4_core|mlx5_core)
+            [ -n "$IFACE" ] && save_capabilities "$PCI" "$IFACE" "$DRIVER"
             modprobe ib_uverbs 2>/dev/null || true
-            modprobe "${CURRENT_DRIVER%_core}_ib" 2>/dev/null || true
+            modprobe "${DRIVER%_core}_ib" 2>/dev/null || true
             return 0
             ;;
     esac
-    
-    [ -n "$IFACE" ] && ip link set "$IFACE" down 2>/dev/null
-    
-    [ "$CURRENT_DRIVER" = "vfio-pci" ] || [ "$CURRENT_DRIVER" = "uio_pci_generic" ] && return 0
-    
-    [ -n "$CURRENT_DRIVER" ] && {
-        echo "$PCI_ADDR" > /sys/bus/pci/devices/$PCI_ADDR/driver/unbind 2>/dev/null || true
-        sleep 0.3
-    }
-    
-    local VENDOR_ID=$(cat /sys/bus/pci/devices/$PCI_ADDR/vendor 2>/dev/null | sed 's/0x//')
-    local DEVICE_ID=$(cat /sys/bus/pci/devices/$PCI_ADDR/device 2>/dev/null | sed 's/0x//')
-    
-    if [ -d /sys/bus/pci/drivers/vfio-pci ]; then
-        echo "$VENDOR_ID $DEVICE_ID" > /sys/bus/pci/drivers/vfio-pci/new_id 2>/dev/null || true
-        echo "$PCI_ADDR" > /sys/bus/pci/drivers/vfio-pci/bind 2>/dev/null || {
-            echo "$VENDOR_ID $DEVICE_ID" > /sys/bus/pci/drivers/uio_pci_generic/new_id 2>/dev/null || true
-            echo "$PCI_ADDR" > /sys/bus/pci/drivers/uio_pci_generic/bind 2>/dev/null || true
-        }
-    else
-        echo "$VENDOR_ID $DEVICE_ID" > /sys/bus/pci/drivers/uio_pci_generic/new_id 2>/dev/null || true
-        echo "$PCI_ADDR" > /sys/bus/pci/drivers/uio_pci_generic/bind 2>/dev/null || true
+
+    if [ -n "$IFACE" ]; then
+        save_capabilities "$PCI" "$IFACE" "$DRIVER"
+        ip link set "$IFACE" down 2>/dev/null
     fi
+
+    for TARGET in $TARGETS; do
+        [ -d "/sys/bus/pci/drivers/$TARGET" ] || continue
+        echo "$TARGET" > "$DEV/driver_override" 2>/dev/null || continue
+        [ -L "$DEV/driver" ] && echo "$PCI" > "$DEV/driver/unbind" 2>/dev/null
+        echo "$PCI" > "/sys/bus/pci/drivers/$TARGET/bind" 2>/dev/null
+        [ "$(current_driver "$DEV")" = "$TARGET" ] && return 0
+    done
+
+    echo > "$DEV/driver_override" 2>/dev/null
+    echo "$PCI" > /sys/bus/pci/drivers_probe 2>/dev/null
+    echo "WARNING: $PCI could not be bound to $TARGETS"
+    return 1
 }
 
-for PCI in $PCI_DEVICES; do
-    bind_to_dpdk "$PCI"
+for DEV in /sys/bus/pci/devices/*; do
+    case "$(cat "$DEV/class" 2>/dev/null)" in
+        0x0200*)
+            ;;
+        0x0280*)
+            IFACE=$(nic_iface "$DEV")
+            [ -n "$IFACE" ] || continue
+            [ -e "/sys/class/net/$IFACE/wireless" ] || [ -e "/sys/class/net/$IFACE/phy80211" ] && continue
+            ;;
+        *)
+            continue
+            ;;
+    esac
+    bind_to_dpdk "$(basename "$DEV")"
 done
 
 exit 0
