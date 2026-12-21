@@ -717,7 +717,6 @@ net.core.rmem_max=268435456
 net.core.wmem_max=268435456
 net.core.netdev_max_backlog=65536
 net.core.netdev_budget=600
-net.core.netdev_budget_usecs=4000
 net.core.somaxconn=65535
 net.core.optmem_max=67108864
 net.ipv4.tcp_max_syn_backlog=65535
